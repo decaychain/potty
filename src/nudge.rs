@@ -1,0 +1,387 @@
+//! Nudges: telling an idle agent session that the pipeline it said it was waiting for has
+//! finished. Deciding is pure and lives here; typing into the pane is the window's job.
+//!
+//! A nudge is text typed into someone's terminal, so the rules are deliberately narrow. Only a
+//! root session that has finished its turn is nudged, at most once per declared wait, and only
+//! for a pipeline that is known to be the awaited one. The text is fixed words and numbers:
+//! nothing from a branch name, title or address is ever typed.
+use crate::agent::{Record, State, Wait, WaitOn};
+use crate::services::{BranchState, Phase};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Passed,
+    Failed,
+    Canceled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Nudge {
+    /// The session's record key.
+    pub session: String,
+    /// Which report's wait this answers.
+    pub declared_at: u64,
+    pub pipeline: u64,
+    pub merge_request: Option<u64>,
+    pub outcome: Outcome,
+}
+
+impl Nudge {
+    /// What the panel shows: `Pipeline #48211 passed`.
+    pub fn label(&self) -> String {
+        let outcome = match self.outcome {
+            Outcome::Passed => "passed",
+            Outcome::Failed => "failed",
+            Outcome::Canceled => "was canceled",
+        };
+        format!("Pipeline #{} {outcome}", self.pipeline)
+    }
+
+    /// What is typed into the agent's prompt. Letters, digits, spaces, a colon and full stops
+    /// only, so that it is harmless even if the pane turns out to hold a shell.
+    pub fn text(&self) -> String {
+        let outcome = match self.outcome {
+            Outcome::Passed => "passed",
+            Outcome::Failed => "failed",
+            Outcome::Canceled => "was canceled",
+        };
+        let scope = match self.merge_request {
+            Some(iid) => format!(" for merge request {iid}"),
+            None => String::new(),
+        };
+        format!(
+            "Potty: pipeline {}{scope} {outcome}. You said you were waiting for it.",
+            self.pipeline
+        )
+    }
+}
+
+/// What has been seen of one declared wait since it was first noticed.
+#[derive(Default)]
+struct Watch {
+    /// The pipeline that was current when the wait was first noticed. It may be the one before
+    /// the awaited one, so finding it finished proves nothing.
+    first: Option<u64>,
+    /// A pipeline was seen running, or a new one appeared, after the wait was noticed.
+    armed: bool,
+    done: bool,
+}
+
+/// Remembers, per declared wait, enough to tell the awaited pipeline from the one before it.
+#[derive(Default)]
+pub struct Tracker {
+    waits: BTreeMap<(String, u64), Watch>,
+}
+
+/// The pipeline number at the end of an address such as `…/-/pipelines/48211`.
+fn target_id(wait: &Wait) -> Option<u64> {
+    let (_, id) = wait
+        .target
+        .trim_end_matches('/')
+        .rsplit_once("/pipelines/")?;
+    id.parse().ok()
+}
+
+impl Tracker {
+    /// Look at a session and what is observed for its work item's branches. Returns a nudge the
+    /// first time its declared pipeline wait is known to be over; call again whenever the
+    /// record or the observations change.
+    pub fn check(&mut self, record: &Record, branches: &[&BranchState]) -> Option<Nudge> {
+        // A sub-agent shares its parent's pane: typing there would address the parent. A
+        // session asking for approval has a dialog open that the text would answer.
+        if record.parent.is_some()
+            || record.parent_pending()
+            || record.state != State::ResponseReady
+        {
+            return None;
+        }
+        let wait = record
+            .standing_waits()
+            .iter()
+            .find(|w| w.on == WaitOn::Pipeline)?;
+        let key = (record.key(), record.declared_at);
+        let watch = self.waits.entry(key).or_default();
+        if watch.done {
+            return None;
+        }
+        let current = branches.iter().flat_map(|branch| {
+            let open = branch.merge_requests.iter().filter(|mr| mr.open());
+            open.filter_map(|mr| Some((mr.pipeline.as_ref()?, Some(mr.iid))))
+                .chain(branch.pipeline.as_ref().map(|p| (p, None)))
+        });
+        let (pipeline, merge_request) = match target_id(wait) {
+            // The agent named it: that one, or a newer one that has replaced it.
+            Some(id) => current
+                .filter(|(p, _)| p.id >= id)
+                .min_by_key(|(p, _)| p.id)?,
+            None => {
+                // Unnamed: only unambiguous if the item has a single current pipeline.
+                let mut current = current;
+                let (only, None) = (current.next()?, current.next()) else {
+                    return None;
+                };
+                let first = *watch.first.get_or_insert(only.0.id);
+                watch.armed |= only.0.id != first || only.0.phase() == Phase::Active;
+                if !watch.armed {
+                    return None;
+                }
+                only
+            }
+        };
+        let outcome = match pipeline.phase() {
+            Phase::Passed => Outcome::Passed,
+            Phase::Failed => Outcome::Failed,
+            Phase::Canceled => Outcome::Canceled,
+            _ => return None,
+        };
+        watch.done = true;
+        Some(Nudge {
+            session: record.key(),
+            declared_at: record.declared_at,
+            pipeline: pipeline.id,
+            merge_request,
+            outcome,
+        })
+    }
+
+    /// Whether `nudge` still answers a wait that stands: the session is idle and has not been
+    /// prompted or reported again since.
+    pub fn stands(nudge: &Nudge, record: &Record) -> bool {
+        record.key() == nudge.session
+            && record.declared_at == nudge.declared_at
+            && record.state == State::ResponseReady
+            && record.parent.is_none()
+            && record
+                .standing_waits()
+                .iter()
+                .any(|w| w.on == WaitOn::Pipeline)
+    }
+
+    /// Forget waits of sessions that are gone or have moved on.
+    pub fn retain<'a>(&mut self, records: impl IntoIterator<Item = &'a Record>) {
+        let standing: Vec<(String, u64)> = records
+            .into_iter()
+            .map(|r| (r.key(), r.declared_at))
+            .collect();
+        self.waits.retain(|key, _| standing.contains(key));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::Declared;
+    use crate::notify::Tool;
+    use crate::services::{MergeRequest, Pipeline};
+
+    fn pipeline(id: u64, status: &str) -> Pipeline {
+        Pipeline {
+            id,
+            status: status.into(),
+            url: String::new(),
+        }
+    }
+    fn branch(id: u64, status: &str) -> BranchState {
+        BranchState {
+            pipeline: Some(pipeline(id, status)),
+            ..Default::default()
+        }
+    }
+    fn with_merge_request(id: u64, status: &str) -> BranchState {
+        BranchState {
+            merge_requests: vec![MergeRequest {
+                iid: 482,
+                title: "Add $(rm -rf ~) screen".into(),
+                state: "opened".into(),
+                draft: false,
+                url: String::new(),
+                conflicts: false,
+                threads_resolved: true,
+                pipeline: Some(pipeline(id, status)),
+                approvals: None,
+            }],
+            ..Default::default()
+        }
+    }
+    /// An idle root session that reported a wait on a pipeline, with or without its address.
+    fn waiting(target: &str) -> Record {
+        let payload = serde_json::json!({"hook_event_name":"Stop", "session_id":"a"});
+        let mut record =
+            crate::agent::hook(Tool::Claude, &payload, "o".into(), "h".into(), Some(1)).unwrap();
+        record.declared = Some(Declared {
+            waits: vec![Wait {
+                on: WaitOn::Pipeline,
+                target: target.into(),
+                note: "e2e".into(),
+            }],
+            ..Default::default()
+        });
+        record.declared_at = record.state_at;
+        record
+    }
+    const ADDRESS: &str = "https://gitlab.example.com/group/app/-/pipelines/48211";
+
+    #[test]
+    fn a_named_pipeline_is_nudged_once_when_it_finishes() {
+        let mut tracker = Tracker::default();
+        let record = waiting(ADDRESS);
+        // Not while it runs, and not for the pipeline before it, however it ended.
+        assert_eq!(
+            tracker.check(&record, &[&with_merge_request(48211, "running")]),
+            None
+        );
+        assert_eq!(tracker.check(&record, &[&branch(48000, "success")]), None);
+        assert_eq!(tracker.check(&record, &[]), None);
+        let nudge = tracker
+            .check(&record, &[&with_merge_request(48211, "failed")])
+            .unwrap();
+        assert_eq!(
+            (nudge.pipeline, nudge.merge_request, nudge.outcome),
+            (48211, Some(482), Outcome::Failed)
+        );
+        assert_eq!(nudge.label(), "Pipeline #48211 failed");
+        assert_eq!(
+            nudge.text(),
+            "Potty: pipeline 48211 for merge request 482 failed. You said you were waiting for it."
+        );
+        assert!(Tracker::stands(&nudge, &record));
+        // Once per wait, however often the same state is seen again.
+        assert_eq!(
+            tracker.check(&record, &[&with_merge_request(48211, "failed")]),
+            None
+        );
+
+        // It finished before the first look: the address is proof enough.
+        let mut tracker = Tracker::default();
+        let done = tracker
+            .check(&record, &[&branch(48211, "success")])
+            .unwrap();
+        assert_eq!((done.merge_request, done.outcome), (None, Outcome::Passed));
+        // A newer pipeline replaced the named one: its result is the one that matters.
+        let mut tracker = Tracker::default();
+        let newer = tracker
+            .check(
+                &record,
+                &[&branch(48000, "success"), &branch(48300, "canceled")],
+            )
+            .unwrap();
+        assert_eq!((newer.pipeline, newer.outcome), (48300, Outcome::Canceled));
+        // A manual or skipped pipeline has not finished in a way worth interrupting for.
+        let mut tracker = Tracker::default();
+        for status in ["manual", "skipped", "pending", "created"] {
+            assert_eq!(
+                tracker.check(&record, &[&branch(48211, status)]),
+                None,
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unnamed_pipeline_needs_to_be_seen_starting_or_changing() {
+        let record = waiting("");
+        // Finished at first sight: it may be the pipeline from before the push.
+        let mut tracker = Tracker::default();
+        assert_eq!(tracker.check(&record, &[&branch(7, "success")]), None);
+        assert_eq!(tracker.check(&record, &[&branch(7, "success")]), None);
+        // Then a new one appears and runs, and later finishes.
+        assert_eq!(tracker.check(&record, &[&branch(8, "running")]), None);
+        let nudge = tracker.check(&record, &[&branch(8, "success")]).unwrap();
+        assert_eq!((nudge.pipeline, nudge.outcome), (8, Outcome::Passed));
+        assert_eq!(
+            nudge.text(),
+            "Potty: pipeline 8 passed. You said you were waiting for it."
+        );
+
+        // Seen running first, then finished.
+        let mut tracker = Tracker::default();
+        assert_eq!(tracker.check(&record, &[&branch(7, "running")]), None);
+        assert!(tracker.check(&record, &[&branch(7, "failed")]).is_some());
+        // A new one that had already finished when first seen still counts: it is not the old.
+        let mut tracker = Tracker::default();
+        assert_eq!(tracker.check(&record, &[&branch(7, "success")]), None);
+        assert!(tracker.check(&record, &[&branch(8, "failed")]).is_some());
+        // Two current pipelines and no address: which one is meant cannot be known.
+        let mut tracker = Tracker::default();
+        let two = [&branch(7, "running"), &branch(9, "running")];
+        assert_eq!(tracker.check(&record, &two), None);
+        let two = [&branch(7, "success"), &branch(9, "success")];
+        assert_eq!(tracker.check(&record, &two), None);
+    }
+
+    #[test]
+    fn only_an_idle_root_session_with_a_standing_wait_is_nudged() {
+        let done = with_merge_request(48211, "success");
+        let nudged = |record: &Record| Tracker::default().check(record, &[&done]).is_some();
+        let record = waiting(ADDRESS);
+        assert!(nudged(&record));
+        // Working, asking for approval (a dialog is open), ended, or state unknown.
+        for state in [
+            State::Working,
+            State::NeedsYou,
+            State::Ended,
+            State::Unknown,
+        ] {
+            let mut other = record.clone();
+            other.state = state;
+            assert!(!nudged(&other), "{state:?}");
+        }
+        // Prompted since the report: the user has taken over.
+        let mut prompted = record.clone();
+        prompted.prompt_at = prompted.declared_at + 1;
+        assert!(!nudged(&prompted));
+        // A sub-agent, or a session that may yet turn out to be one.
+        let mut child = record.clone();
+        child.parent = Some(crate::agent::Parent {
+            tool: Tool::Claude,
+            session: "root".into(),
+        });
+        assert!(!nudged(&child));
+        let mut undecided = record.clone();
+        undecided.lineage.pids = vec![100];
+        assert!(!nudged(&undecided));
+        // Waiting for something else.
+        let mut review = record.clone();
+        review.declared.as_mut().unwrap().waits[0].on = WaitOn::Review;
+        assert!(!nudged(&review));
+
+        // A new report is a new wait and can be nudged again; the old one is forgotten.
+        let mut tracker = Tracker::default();
+        let first = tracker.check(&record, &[&done]).unwrap();
+        let mut again = record.clone();
+        again.declared_at += 10;
+        again.state_at += 10;
+        assert!(!Tracker::stands(&first, &again));
+        assert!(tracker.check(&again, &[&done]).is_some());
+        tracker.retain([&again]);
+        assert_eq!(tracker.waits.len(), 1);
+        tracker.retain([]);
+        assert!(tracker.waits.is_empty());
+    }
+
+    #[test]
+    fn nothing_from_outside_is_ever_typed() {
+        let mut tracker = Tracker::default();
+        let nudge = tracker
+            .check(
+                &waiting("https://gitlab.example.com/$(reboot)/-/pipelines/48211"),
+                &[&with_merge_request(48211, "success")],
+            )
+            .unwrap();
+        let text = nudge.text();
+        assert!(
+            text.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | ':' | '.')),
+            "{text}"
+        );
+        // An address that does not end in a pipeline number is no address at all.
+        for target in [
+            "https://gitlab.example.com/x/-/pipelines/",
+            "pipelines/abc",
+            "48211",
+        ] {
+            assert_eq!(target_id(&waiting(target).declared.unwrap().waits[0]), None);
+        }
+    }
+}

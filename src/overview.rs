@@ -285,6 +285,8 @@ pub struct Overview {
     observed_branches:
         std::collections::BTreeMap<potty::items::Branch, potty::services::BranchState>,
     observed_tickets: std::collections::BTreeMap<String, potty::services::TicketState>,
+    /// Finished pipelines that idle sessions wait for, offered to the user to pass on.
+    pub nudges: Vec<potty::nudge::Nudge>,
     /// The item with an open text field, the draft, and whether it is a new to-do (else the
     /// item's name).
     item_editor: Option<(String, String, bool)>,
@@ -305,6 +307,11 @@ pub enum OverviewAction {
     RefreshItems,
     /// Ask GitLab and JIRA again now instead of waiting for the next poll.
     RefreshObserved,
+    /// The user answered an offered nudge: type it into the session's pane, or drop it.
+    Nudge {
+        nudge: potty::nudge::Nudge,
+        send: bool,
+    },
 }
 
 impl Overview {
@@ -346,6 +353,7 @@ impl Overview {
                 self.view = View::Current;
             }
             self.item_editor = None;
+            self.nudges.clear();
             self.collapsed_items.clear();
             self.actions.retain(|a| {
                 !matches!(
@@ -367,6 +375,14 @@ impl Overview {
         self.observed_tickets
             .retain(|ticket, _| tickets.iter().any(|owned| owned.contains(ticket)));
         self.items = items;
+    }
+
+    /// What is observed for an item's branches, for those that have been asked about.
+    pub fn observed_for(&self, item: &potty::items::Item) -> Vec<&potty::services::BranchState> {
+        item.branches
+            .iter()
+            .filter_map(|branch| self.observed_branches.get(branch))
+            .collect()
     }
 
     /// Take in what the background watcher fetched.
@@ -1719,7 +1735,8 @@ impl Overview {
             .filter(|b| b.tasks > 0 && r.state != State::Ended)
             .map(|b| (b, r.background_at));
         // What the session itself declared. Its to-dos are on its item's card, if it has one.
-        let mut declared: Vec<String> = fresh_waits(r).iter().map(|w| wait_line(r, w)).collect();
+        let mut declared: Vec<String> =
+            r.standing_waits().iter().map(|w| wait_line(r, w)).collect();
         if self.item_of(r).is_none() {
             let todos = r.declared.iter().flat_map(|d| &d.todos);
             declared.extend(todos.map(|todo| format!("For you: {todo}")));
@@ -1891,16 +1908,12 @@ impl Overview {
         let has = |state: State| live.iter().any(|r| r.state == state);
         let waits = |on: Option<WaitOn>| {
             live.iter()
-                .flat_map(|r| fresh_waits(r))
+                .flat_map(|r| r.standing_waits())
                 .any(|w| on.is_none_or(|on| w.on == on))
         };
         let blue = crate::chrome_blue();
         // Who has to act next, as far as the sessions (sub-agents included) can tell.
-        let observed: Vec<&potty::services::BranchState> = item
-            .branches
-            .iter()
-            .filter_map(|branch| self.observed_branches.get(branch))
-            .collect();
+        let observed = self.observed_for(item);
         let waiting = if item.closed {
             None
         } else {
@@ -1937,6 +1950,7 @@ impl Overview {
             .item_editor
             .take_if(|(id, ..)| id == &item.id && !collapsed);
         let mut edit = None;
+        let mut answered = None;
         let mut stop_editing = false;
         let fill = ui.painter().add(egui::Shape::Noop);
         let builder = egui::UiBuilder::new().sense(egui::Sense::click());
@@ -2060,7 +2074,34 @@ impl Overview {
                         observed_lines(ui, branch, state);
                     }
                     for record in live {
-                        for wait in fresh_waits(record) {
+                        // A finished pipeline this session waits for: pass it on, or not.
+                        let key = record.key();
+                        for nudge in self.nudges.iter().filter(|n| n.session == key) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.spacing_mut().button_padding.x = 4.0;
+                                ui.label(
+                                    egui::RichText::new(nudge.label())
+                                        .small()
+                                        .color(chrome_accent()),
+                                );
+                                let tell = format!("Tell {}", tool_name(record.tool));
+                                if ui
+                                    .small_button(tell)
+                                    .on_hover_text(format!(
+                                        "Types this into the session's pane and presses Enter:\n{}",
+                                        nudge.text()
+                                    ))
+                                    .clicked()
+                                {
+                                    answered = Some((nudge.clone(), true));
+                                }
+                                if ui.small_button("Dismiss").clicked() {
+                                    answered = Some((nudge.clone(), false));
+                                }
+                            });
+                        }
+                        for wait in record.standing_waits() {
                             let line = wait_line(record, wait);
                             let hover = if wait.target.is_empty() {
                                 line.clone()
@@ -2214,6 +2255,9 @@ impl Overview {
         }
         if let Some(edit) = edit {
             self.actions.push(OverviewAction::Item(edit));
+        }
+        if let Some((nudge, send)) = answered {
+            self.actions.push(OverviewAction::Nudge { nudge, send });
         }
         !collapsed
     }
@@ -2540,21 +2584,6 @@ fn tool_name(tool: potty::notify::Tool) -> &'static str {
         potty::notify::Tool::Claude => "Claude",
         potty::notify::Tool::Codex => "Codex",
         _ => "an agent",
-    }
-}
-
-/// The waits a session declared that still stand: not while it works again, and not if the
-/// user has prompted it since the report.
-fn fresh_waits(record: &potty::agent::Record) -> &[potty::agent::Wait] {
-    use potty::agent::State;
-    match &record.declared {
-        Some(declared)
-            if !matches!(record.state, State::Working | State::Ended)
-                && record.declared_at >= record.prompt_at =>
-        {
-            &declared.waits
-        }
-        _ => &[],
     }
 }
 
@@ -4165,6 +4194,105 @@ mod tests {
         // The member's own to-dos are on the card, not repeated in its row.
         overview.expanded = Some(a.clone());
         assert!(!has(&texts(&mut overview), "- For you: Ship it"));
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn a_finished_pipeline_is_offered_to_the_waiting_session_not_sent() {
+        use potty::items::{Item, Member, Session, Snapshot};
+        use potty::nudge::{Nudge, Outcome};
+        let mut overview = Overview::live();
+        overview.open = true;
+        let mut record = live_session("a", 1);
+        record.state = potty::agent::State::ResponseReady;
+        let key = record.key();
+        overview.locations.insert(key.clone(), 1);
+        overview.store.merge(record);
+        let mut snapshot = Snapshot::default();
+        snapshot.items.insert(
+            "one".into(),
+            Item {
+                id: "one".into(),
+                name: "New dashboard".into(),
+                members: vec![Member {
+                    id: Session::of(&live_session("a", 1)),
+                    title: String::new(),
+                }],
+                created: 1,
+                updated: 1,
+                ..Item::default()
+            },
+        );
+        overview.set_items(Some(snapshot));
+        let nudge = Nudge {
+            session: key,
+            declared_at: 1,
+            pipeline: 48211,
+            merge_request: Some(482),
+            outcome: Outcome::Passed,
+        };
+        overview.nudges.push(nudge.clone());
+
+        let ctx = egui::Context::default();
+        crate::apply_chrome_style(&ctx, 13.0);
+        let run = |overview: &mut Overview, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    overview.show(ctx);
+                },
+            )
+        };
+        let find = |overview: &mut Overview, text: &str| {
+            run(overview, vec![]);
+            run(overview, vec![])
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == text => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+        };
+        let click = |overview: &mut Overview, text: &str| {
+            let pos = find(overview, text).unwrap_or_else(|| panic!("Missing {text}"));
+            run(overview, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                run(
+                    overview,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    }],
+                );
+            }
+        };
+        assert!(find(&mut overview, "Pipeline #48211 passed").is_some());
+        // Showing the offer sends nothing; each button asks the window for one thing.
+        assert!(overview.actions.is_empty());
+        click(&mut overview, "Tell Claude");
+        assert!(matches!(
+            overview.actions.pop(),
+            Some(OverviewAction::Nudge { nudge: n, send: true }) if n == nudge
+        ));
+        click(&mut overview, "Dismiss");
+        assert!(matches!(
+            overview.actions.pop(),
+            Some(OverviewAction::Nudge { nudge: n, send: false }) if n == nudge
+        ));
+        // Offers go with the feature.
+        overview.set_items(None);
+        assert!(overview.nudges.is_empty());
     }
 
     #[test]

@@ -363,6 +363,19 @@ impl Record {
     pub fn parent_pending(&self) -> bool {
         self.parent_at == 0 && !self.lineage.pids.is_empty()
     }
+    /// The waits this session declared that still stand: not while it works again or has
+    /// ended, and not once the user has prompted it since the report.
+    pub fn standing_waits(&self) -> &[Wait] {
+        match &self.declared {
+            Some(declared)
+                if !matches!(self.state, State::Working | State::Ended)
+                    && self.declared_at >= self.prompt_at =>
+            {
+                &declared.waits
+            }
+            _ => &[],
+        }
+    }
     pub fn parent_key(&self) -> Option<String> {
         let parent = self.parent.as_ref()?;
         Some(

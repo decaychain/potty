@@ -1,7 +1,6 @@
 # Work items
 
-> Status: **experimental**. This describes what is implemented. Nudging a waiting session when
-> what it waits for happens is planned and not part of it.
+> Status: **experimental**. This describes what is implemented.
 
 A work item is the unit of work one layer above agent sessions: the thing a ticket, a branch,
 a merge request and several Claude Code or Codex sessions are all about. The session overview
@@ -137,9 +136,56 @@ predates them still accepts the report and shows the briefing. Agents learn abou
 from the bundled skill: re-run `potty-notify --install-overview claude` (or `codex`) with the
 new helper and restart the agents.
 
-A wait names its session and, when the agent gave one, the exact pipeline or merge request.
-That is what a later version needs to prompt the waiting session when the thing it waits for
-has happened.
+## Nudges
+
+When an idle session has declared that it waits for a pipeline and Potty
+[observes](#observed-state) that pipeline finish, Potty can tell the session, by typing one line
+into its pane and pressing Enter:
+
+```
+Potty: pipeline 48211 for merge request 482 passed. You said you were waiting for it.
+```
+
+By default Potty only offers this. The session's card shows `Pipeline #48211 passed` with
+**Tell Claude** (or **Tell Codex**) and **Dismiss**; the button's tooltip shows the exact text.
+Nothing is typed until you click. Set the mode with this **top-level** option in `potty.toml`:
+
+```toml
+nudges = "ask"    # default: offer a button
+# nudges = "auto" # type it unasked
+# nudges = "off"
+```
+
+Any other value turns nudges off. With `auto`, a nudge is still only offered, not sent, when
+the session's pane has the focus, because text arriving there would land in whatever you are
+typing. **An agent's prompt in an unfocused pane can also hold a draft you left there; a nudge
+would be appended to it and submitted.** That cannot be detected, and is the reason `ask` is
+the default.
+
+A nudge is typed into a terminal, so the rules for sending one are narrow:
+
+- Only a session that has finished its turn. Not one that is working, and not one asking for
+  approval, where the text would answer the dialog.
+- Only a session that is not a sub-agent, since a sub-agent shares its parent's pane.
+- Only while the wait stands: once you prompt the session, or it reports again, the offer lapses.
+- At most once per declared wait.
+- For a local session, only if the agent's process is still running (Linux), so that a pane
+  whose agent has exited to a shell is left alone. This cannot be checked for remote sessions.
+- The line consists of fixed words and the pipeline and merge request numbers. Nothing from a
+  branch name, title or address is typed, so even in a shell it would only be an unknown command.
+
+Which pipeline is "the awaited one":
+
+- If the agent gave the pipeline's address in the wait's `target`, that pipeline, or a newer one
+  that replaced it. This works even when it finished before Potty first looked.
+- Otherwise, the item's single current pipeline, and only once Potty has seen it running or
+  seen it replace an earlier one after the wait was declared. A pipeline that was already
+  finished when the wait was first noticed may be the one from before the push, so it is not
+  reported. With two current pipelines and no address, nothing is reported.
+
+Only passed, failed and canceled pipelines are reported. Waits on review or on anything else
+are shown but not nudged. Nudges need observed state, so they need the session's branch to
+belong to a work item on a configured GitLab host.
 
 ## Observed state
 

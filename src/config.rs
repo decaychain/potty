@@ -20,6 +20,9 @@ pub struct Config {
     pub saved_contexts: bool,
     /// Work items: the Items overview view and its local store; sessions stay listed without it.
     pub work_items: bool,
+    /// Telling an idle agent that the pipeline it waits for has finished, by typing into its
+    /// pane: "ask" (default: offer a button), "auto" (type it unasked), or "off".
+    pub nudges: String,
     /// None → generic monospace; otherwise a specific family name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_family: Option<String>,
@@ -230,6 +233,7 @@ impl Default for Config {
         Self {
             saved_contexts: true,
             work_items: true,
+            nudges: "ask".into(),
             font_family: None,
             shell: None,
             font_size: 15.0,
@@ -307,6 +311,16 @@ impl Config {
                 work_items: false,
                 ..Self::default()
             },
+        }
+    }
+
+    /// Whether nudges are on, and if so whether they are sent unasked. Anything but the two
+    /// known words turns them off.
+    pub fn nudge_mode(&self) -> Option<bool> {
+        match self.nudges.as_str() {
+            "ask" => Some(false),
+            "auto" => Some(true),
+            _ => None,
         }
     }
 
@@ -431,6 +445,20 @@ mod tests {
             !toml::from_str::<Config>(&toml::to_string(&cfg).unwrap())
                 .unwrap()
                 .work_items
+        );
+    }
+
+    #[test]
+    fn nudges_ask_by_default_and_never_act_on_an_unknown_setting() {
+        assert_eq!(Config::default().nudge_mode(), Some(false));
+        let mode = |text: &str| toml::from_str::<Config>(text).unwrap().nudge_mode();
+        assert_eq!(mode("font_size = 14"), Some(false));
+        assert_eq!(mode("nudges = \"auto\""), Some(true));
+        assert_eq!(mode("nudges = \"off\""), None);
+        assert_eq!(
+            mode("nudges = \"Auto\""),
+            None,
+            "a typo must not type into panes"
         );
     }
 

@@ -3104,6 +3104,8 @@ struct App {
     items: Option<potty::items::Repository>,
     /// Polls GitLab and JIRA for the open work items. Dropping it ends its thread.
     watcher: Option<potty::services::Watcher>,
+    /// Which declared pipeline waits have been answered.
+    nudges: potty::nudge::Tracker,
     context_remote: HashMap<String, ConnId>,
     context_panes: HashMap<(String, String), PaneId>,
 
@@ -3310,6 +3312,7 @@ impl App {
             contexts: None,
             items: None,
             watcher: None,
+            nudges: potty::nudge::Tracker::default(),
             context_remote: HashMap::new(),
             context_panes: HashMap::new(),
             dirty: std::collections::HashSet::new(),
@@ -5349,6 +5352,80 @@ impl App {
         }
         // Even with the items unchanged, a session starting or ending changes what is live.
         self.sync_watch();
+        self.check_nudges();
+    }
+
+    /// See whether a pipeline some idle session waits for has finished, and tell it or offer
+    /// to. Runs whenever a session or the observed state changes.
+    fn check_nudges(&mut self) {
+        use potty::nudge::Tracker;
+        let (Some(auto), Some(repo)) = (self.config.nudge_mode(), &self.items) else {
+            self.overview.nudges.clear();
+            return;
+        };
+        let mut found = Vec::new();
+        for record in self.overview.store.records.values() {
+            let session = potty::items::Session::of(record);
+            let Some(item) = repo.snapshot.item_of(&session) else {
+                continue;
+            };
+            let branches = self.overview.observed_for(item);
+            found.extend(self.nudges.check(record, &branches));
+        }
+        self.nudges.retain(self.overview.store.records.values());
+        // An offer lapses when the session moves on by itself.
+        let store = &self.overview.store;
+        self.overview.nudges.retain(|nudge| {
+            let record = store.records.get(&nudge.session);
+            record.is_some_and(|record| Tracker::stands(nudge, record))
+        });
+        for nudge in found {
+            match self.nudge_pane(&nudge) {
+                // Unasked only into a pane the user is not looking at: text arriving in the
+                // focused pane would land in whatever they are typing.
+                Some(pane) if auto && pane != self.workspace.active_tab().focus => {
+                    self.send_nudge(pane, &nudge);
+                }
+                Some(_) => self.overview.nudges.push(nudge),
+                None => {}
+            }
+        }
+    }
+
+    /// The pane to type a nudge into, if it is still safe to: the wait stands, the pane is
+    /// open, and, where it can be checked, the agent's process is still alive.
+    fn nudge_pane(&self, nudge: &potty::nudge::Nudge) -> Option<PaneId> {
+        let record = self.overview.store.records.get(&nudge.session)?;
+        if !potty::nudge::Tracker::stands(nudge, record) {
+            return None;
+        }
+        let pane = *self.overview.locations.get(&nudge.session)?;
+        if !self.terms.contains_key(&pane) {
+            return None;
+        }
+        // If a local agent has exited without saying so, its pane now holds a shell.
+        #[cfg(target_os = "linux")]
+        if !self.overview_remote.contains_key(&nudge.session)
+            && record.lineage.settled
+            && let Some(agent) = record.lineage.pids.first()
+            && !std::path::Path::new("/proc")
+                .join(agent.to_string())
+                .exists()
+        {
+            return None;
+        }
+        Some(pane)
+    }
+
+    fn send_nudge(&mut self, pane: PaneId, nudge: &potty::nudge::Nudge) {
+        self.write_pty(pane, nudge.text().as_bytes());
+        // An agent's prompt takes text and Enter arriving together as a paste, so Enter is
+        // pressed separately, a moment later.
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let _ = proxy.send_event(UserEvent::PtyWrite(pane, "\r".into()));
+        });
     }
 
     fn configure_contexts(&mut self) {
@@ -6368,6 +6445,12 @@ impl App {
                     }
                     self.sync_watch();
                 }
+                overview::OverviewAction::Nudge { nudge, send } => {
+                    self.overview.nudges.retain(|n| n != &nudge);
+                    if send && let Some(pane) = self.nudge_pane(&nudge) {
+                        self.send_nudge(pane, &nudge);
+                    }
+                }
                 overview::OverviewAction::RefreshObserved => {
                     if let Some(watcher) = &self.watcher {
                         watcher.refresh();
@@ -6949,6 +7032,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Observed(update) => {
                 self.overview.observed(*update);
+                self.check_nudges();
                 self.request_redraw();
             }
             UserEvent::PeerNotify(note) => self.on_peer_note(note),
