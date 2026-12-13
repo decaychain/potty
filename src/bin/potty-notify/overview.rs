@@ -1,5 +1,5 @@
 use potty::{
-    agent::{self, Briefing, Message},
+    agent::{self, Message},
     notify::{self, Tool},
 };
 use std::{
@@ -113,9 +113,10 @@ pub fn run() -> bool {
             }
             let path = value("--briefing-file").ok_or("--briefing-file requires a path")?;
             let session = value("--session").ok_or("--session is required")?;
-            let briefing: Briefing = serde_json::from_value(v).map_err(|e| e.to_string())?;
+            let report: agent::Report = serde_json::from_value(v).map_err(|e| e.to_string())?;
+            let (briefing, declared) = report.split();
             #[cfg(unix)]
-            return briefing_relay::Relay::stage(Path::new(path), session, briefing)
+            return briefing_relay::Relay::stage(Path::new(path), session, briefing, declared)
                 .map_err(|e| format!("cannot queue briefing: {e}"));
             #[cfg(not(unix))]
             return Err("briefing relay requires Unix".into());
@@ -132,7 +133,9 @@ pub fn run() -> bool {
             .ok()
             .and_then(|s| s.parse().ok());
         let record = if briefing {
-            let b: Briefing = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+            let report: agent::Report =
+                serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+            let (b, declared) = report.split();
             if !b.valid() {
                 return Err("invalid briefing fields or size limits".into());
             }
@@ -148,6 +151,9 @@ pub fn run() -> bool {
             record.background_at = 0;
             record.briefing_at = agent::now();
             record.briefing = Some(b);
+            // Always sent, empty or not: a report without waits ends the earlier ones.
+            record.declared_at = record.briefing_at;
+            record.declared = Some(declared);
             record
         } else {
             let Some(mut record) = agent::hook(tool, &v, origin, super::hostname(), pane) else {
@@ -244,6 +250,9 @@ fn reporting_context(event: &str, command: &str) -> String {
          aim for at most 60 words total across these three fields. No paragraphs, lists, or repeated context in them. \
          Milestones are optional: at most 3 short phrases, omitting detail already in the summary. \
          Send one JSON object on stdin: {\"title\":\"...\",\"summary\":\"...\",\"next\":\"...\",\"milestones\":[\"...\"]}. \
+         Optional, only where they apply: \"waits\":[{\"on\":\"pipeline|review|user|other\",\"target\":\"address\",\"note\":\"...\"}] \
+         for what this session waits on now; \"todos\":[\"...\"] for things only the user can do, worded the same each time \
+         and dropped once the user says they are done; \"tickets\":[\"KEY-1\"] for the issues this work is for. \
          Preserve any --briefing-file argument: it queues the report for the installed hook without opening a socket. \
          A successful queue operation is not a delivery acknowledgement. \
          Limits: title 120, summary 1200, next 600 UTF-8 bytes; up to 5 milestones of 300 bytes each. \

@@ -1,7 +1,7 @@
 # Work items
 
-> Status: **experimental**. This describes what is implemented. Agent-declared waits, to-dos
-> for you, and nudges are planned and not part of it.
+> Status: **experimental**. This describes what is implemented. Nudging a waiting session when
+> what it waits for happens is planned and not part of it.
 
 A work item is the unit of work one layer above agent sessions: the thing a ticket, a branch,
 a merge request and several Claude Code or Codex sessions are all about. The session overview
@@ -16,6 +16,7 @@ gains an **Items** view that lists live sessions under their items. It builds on
 - Ticket keys such as `PTT-128`, picked out of the branch names and the name you gave it. Text
   written by agents is not searched for them.
 - Its member sessions, on any host.
+- To-dos for you: things only you can do, such as testing a build by hand.
 - A stage: Planned, In progress, In review, Verifying or Done.
 
 A ticket is an attribute of an item, not its identity. An item can have no ticket or several.
@@ -31,12 +32,16 @@ The first rule that applies decides:
    itself. See [Sub-agents](session-overview.md#sub-agents).
 3. **Its branch belongs to an item.** It joins that item. If the item was closed, the new
    session reopens it.
-4. **Its branch belongs to no item.** A new item is created that owns the branch.
+4. **It declares a ticket that exactly one open item has.** It joins that item. See
+   [What agents declare](#what-agents-declare).
+5. **Otherwise**, if it is on a branch no item owns, or declares a ticket, a new item is created
+   with that branch and those tickets.
 
-Rules 3 and 4 need a Git repository and never apply on `main`, `master`, `develop` or `trunk`:
+The branch rules need a Git repository and never apply on `main`, `master`, `develop` or `trunk`:
 many tasks pass through those, so being on one says nothing about which item a session serves.
-Such sessions are listed under **Unassigned** until you assign them. Assigning one does not make
-its item own the shared branch.
+A session there with no declared ticket is listed under **Unassigned** until you assign it.
+Assigning one does not make its item own the shared branch. The branch is checked before the
+declared tickets because it is a fact, and a declaration is an agent's claim.
 
 Membership is sticky. A session that starts on `main` and then creates a feature branch gets its
 item at that point. One that moves to a further unowned branch brings that branch into its item,
@@ -52,10 +57,20 @@ its items stay on that host.
 
 The panel opens on **Items** when work items are enabled. Each item is a card showing its title,
 its tickets and branches, a five-step stage rail, and a line such as `In progress | 2 sessions`.
-At the top right the card says who has to act next. A session that needs you or is working
-comes first: **Needs you**, **Agent working**. Otherwise the card reports what
-[GitLab shows](#observed-state), if anything. Failing that it falls back to the sessions:
-**Response ready**, **Idle**, or **No live session**.
+At the top right the card says who has to act next. It is the first of these that applies:
+
+1. **Needs you**: a session asks for approval, the item has an open to-do, or an idle session
+   declared that it waits on you.
+2. **Agent working**.
+3. What [GitLab shows](#observed-state): CI failed, Waiting on CI, and so on.
+4. What idle sessions [declared](#what-agents-declare) they wait for: **Waiting on CI**,
+   **Waiting on reviewer**, or **Waiting**.
+5. The sessions' own state: **Response ready**, **Idle**, or **No live session**.
+
+Below the stage line the card lists, when there are any: merge requests and pipelines, lines
+such as `Claude waits on a pipeline: e2e suite`, and a **For you** checklist. Open to-dos are
+always shown; finished ones only on an unfolded card. Tick one off when you have done it;
+right-click it to remove it.
 
 The item's live sessions are listed under the card exactly as in the Current view, with their
 sub-agents nested. Click the card to fold them away. A pane taking focus unfolds its item.
@@ -63,8 +78,9 @@ Items with live sessions come first, in session order; the others follow, most r
 first. The **All / Needs you / Ready** filters apply to sessions, and with one active only items
 with matching sessions are shown.
 
-An unfolded card offers **Rename**, **Stage** and **Close item**. **New item** at the top creates
-an empty item to assign sessions to.
+An unfolded card offers **Rename**, **Add to-do**, **Stage** and **Close item**. **New item** at
+the top creates an empty item to assign sessions to. **Show closed items** in the panel's `...`
+menu lists closed items again, so one closed by mistake can be reopened.
 
 ### Stages
 
@@ -75,14 +91,55 @@ Without a choice from you, the stage follows from what is known:
 | Planned | No member session yet |
 | In progress | A member session, and no merge request out of draft |
 | In review | A merge request of one of its branches is open and not a draft |
-| Verifying | A merge request was merged and none is open |
-| Done | You closed the item |
+| Verifying | A merge request was merged, none is open, and a to-do for you is still open |
+| Done | Merged with nothing left for you, or you closed the item |
 
-In review and Verifying need [observed state](#observed-state); without it, set them by hand
-with **Stage**. **Automatic** hands the stage back. A merged merge request does not close the
-item: it stays in Verifying until you close it. Closing an item and setting it to Done are the
-same thing. A closed item stays listed while one of its sessions is still listed, and is hidden
-after that. It still owns its branches.
+In review, Verifying and the merged form of Done need [observed state](#observed-state);
+without it, set them by hand with **Stage**. **Automatic** hands the stage back. An item that
+reaches Done through a merge is not closed: it stays listed, showing Done, until you close it.
+Closing an item and setting it to Done by hand are the same thing. A closed item stays listed
+while one of its sessions is still listed, and is hidden after that. It still owns its branches.
+
+## What agents declare
+
+The [briefing](session-overview.md#publishing-a-briefing) an agent publishes can carry three
+optional fields. Like the briefing they are the agent's claims, not observations, and Potty
+shows them as such.
+
+```json
+{"title":"PTT-128: New Dashboard Screen", "summary":"Merge request opened; pipeline running.",
+ "next":"Waiting for CI, then your manual test.",
+ "waits":[{"on":"pipeline", "target":"https://gitlab.example.com/group/app/-/pipelines/48211"}],
+ "todos":["Test the build artifact by hand on the staging box"],
+ "tickets":["PTT-128"]}
+```
+
+- **`waits`** say what the session is waiting for right now: `on` is `pipeline`, `review`,
+  `user` or `other`, `target` is preferably the pipeline's or merge request's address, and
+  `note` is a few words. Each report replaces the session's waits. They are shown on the card
+  and in the session's details, and stop counting when the session works again or you prompt it.
+- **`todos`** are things only you can do. Each becomes a to-do on the session's item and stays
+  there after the session is gone. Only you tick one off or remove it. An agent repeating a
+  to-do adds nothing, even after you ticked it off, and an agent leaving one out does not
+  withdraw it: a forgetful agent must not lose it for you. A session with no item shows its
+  to-dos in its own details instead.
+- **`tickets`** are the issue keys the work is for. They are added to the session's item and
+  can place a session that no branch places (rule 4 above). Only strings that look like an
+  issue key are taken.
+
+Up to five waits, five to-dos of 300 bytes and eight tickets are taken per report. Unlike the
+briefing itself, these extras are trimmed to fit and not rejected, so an oversized note cannot
+cost the whole report. An unknown field is still an error the agent sees. A sub-agent's
+declarations are shown on its own row and do not reach the item.
+
+The fields travel beside the briefing, not inside it, so a Potty window or `potty-session` that
+predates them still accepts the report and shows the briefing. Agents learn about the fields
+from the bundled skill: re-run `potty-notify --install-overview claude` (or `codex`) with the
+new helper and restart the agents.
+
+A wait names its session and, when the agent gave one, the exact pipeline or merge request.
+That is what a later version needs to prompt the waiting session when the thing it waits for
+has happened.
 
 ## Observed state
 
@@ -179,8 +236,8 @@ replacement, owner-only permissions on Unix, and a 4 MiB limit. A window picks u
 window's changes when the panel opens or a view is selected, and every write builds on the
 newest stored state.
 
-The file holds item names, ticket keys, repository identities, branch names, and for each member
-the host, agent, session ID and last briefing title. Up to 512 items are kept; beyond that the
+The file holds item names, ticket keys, repository identities, branch names, to-do texts, and
+for each member the host, agent, session ID and last briefing title. Up to 512 items are kept; beyond that the
 longest-untouched closed item is dropped first. An unreadable or invalid file is reported in the
 panel and never overwritten.
 

@@ -462,3 +462,55 @@ direct "$NEXT_WORK"
         assert_eq!(record.branch, "feature/PTT-128");
     }
 }
+
+#[test]
+fn a_report_carries_waits_to_dos_and_tickets_beside_the_briefing() {
+    let hooks = ClaudeHooks::new();
+    let publish = |payload: serde_json::Value| {
+        invoke(
+            "claude",
+            &hooks.socket,
+            &["--briefing", "--session", "root"],
+            payload,
+        )
+    };
+    let output = publish(serde_json::json!({
+        "title":"PTT-128: Dashboard", "summary":"Merge request opened.", "next":"Waiting for CI.",
+        "waits":[{"on":"pipeline", "target":"https://gitlab.example.com/g/app/-/pipelines/7"},
+                 {"on":"something_new", "note":"a kind this build does not know"}],
+        "todos":["Test the build by hand on the staging box"],
+        "tickets":["PTT-128"]
+    }));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let record = hooks.read();
+    assert_eq!(record.briefing.as_ref().unwrap().next, "Waiting for CI.");
+    let declared = record.declared.as_ref().unwrap();
+    assert_eq!(declared.waits[0].on, potty::agent::WaitOn::Pipeline);
+    assert_eq!(declared.waits[1].on, potty::agent::WaitOn::Other);
+    assert_eq!(
+        declared.todos,
+        ["Test the build by hand on the staging box"]
+    );
+    assert_eq!(declared.tickets, ["PTT-128"]);
+    assert_eq!(record.declared_at, record.briefing_at);
+    assert!(
+        record.lineage.pids.is_empty(),
+        "a report says nothing about processes"
+    );
+
+    // A plain report is still accepted and ends the earlier waits.
+    assert!(
+        publish(serde_json::json!({"title":"t", "summary":"s"}))
+            .status
+            .success()
+    );
+    assert_eq!(hooks.read().declared, Some(Default::default()));
+    // A misspelled field is an error the agent sees, and nothing is sent.
+    let misspelled = publish(serde_json::json!({"title":"t", "summary":"s", "todo":["x"]}));
+    assert!(!misspelled.status.success());
+    assert!(String::from_utf8_lossy(&misspelled.stderr).contains("todo"));
+}

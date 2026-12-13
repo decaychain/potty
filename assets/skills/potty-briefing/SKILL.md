@@ -34,6 +34,27 @@ Each report replaces the previous briefing; milestones are a compact retained li
 not an append-only log. Quote JSON safely using a literal stdin heredoc or a JSON
 serializer. Never interpolate untrusted text into shell commands.
 
+Three optional fields say, in a form Potty can act on, what the work depends on.
+Leave each out when it does not apply, and never invent an entry to fill one.
+
+- `waits`: what this session is waiting for right now. At most five entries of
+  `{"on":"pipeline"|"review"|"user"|"other", "target":"...", "note":"..."}`. Put the
+  pipeline's or merge request's full address in `target` when you know it, and a few
+  words in `note`. Use `"user"` when you cannot continue until the user decides or does
+  something. Each report replaces the previous waits, so a report without `waits` says
+  nothing is being waited for.
+- `todos`: things only the user can do for this work, such as testing a build by hand or
+  approving a deployment. At most five strings of up to 300 bytes each. Not your own
+  next steps. Potty keeps each one on the work item until the user ticks it off, so
+  word it the same way every time and stop listing it once the user says it is done.
+  Leaving it out does not withdraw it.
+- `tickets`: the issue keys this session's work is for, such as `["PTT-128"]`. Not keys
+  that are merely mentioned.
+
+```json
+{"title":"PTT-128: New Dashboard Screen", "summary":"Merge request opened; pipeline running.", "next":"Waiting for CI, then your manual test.", "waits":[{"on":"pipeline", "target":"https://gitlab.example.com/group/app/-/pipelines/48211"}], "todos":["Test the build artifact by hand on the staging box"], "tickets":["PTT-128"]}
+```
+
 Keep the title anchored to the overall goal and known ticket/reference, if any. A
 follow-up such as "fix the lint", "push it", or "yes" normally advances that same
 goal; it does not rename the task. Change the title when the user changes the goal.

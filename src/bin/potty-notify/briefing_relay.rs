@@ -44,6 +44,8 @@ struct Pending {
     session: String,
     at: u64,
     briefing: Briefing,
+    #[serde(default)]
+    declared: Option<agent::Declared>,
 }
 
 pub struct Relay {
@@ -202,7 +204,12 @@ impl Relay {
         &self.path
     }
 
-    pub fn stage(path: &Path, session: &str, briefing: Briefing) -> io::Result<()> {
+    pub fn stage(
+        path: &Path,
+        session: &str,
+        briefing: Briefing,
+        declared: agent::Declared,
+    ) -> io::Result<()> {
         if !path.is_absolute() || path.file_name().and_then(|n| n.to_str()) != Some(PENDING) {
             return Err(invalid(
                 "expected the pending.json path supplied by the session hook",
@@ -214,7 +221,11 @@ impl Relay {
         let dir = open_directory(parent)?;
         lock(&dir)?;
         let identity: Identity = read_json(&dir, "identity.json")?;
-        if identity.version != 1 || identity.session != session || !briefing.valid() {
+        if identity.version != 1
+            || identity.session != session
+            || !briefing.valid()
+            || !declared.valid()
+        {
             return Err(invalid("invalid briefing or relay session mismatch"));
         }
         write_json(
@@ -224,6 +235,7 @@ impl Relay {
                 session: session.to_owned(),
                 at: agent::now(),
                 briefing,
+                declared: Some(declared),
             },
         )
     }
@@ -263,6 +275,14 @@ impl Relay {
         update.response_at = 0;
         update.briefing_at = pending.at;
         update.briefing = Some(pending.briefing);
+        if pending
+            .declared
+            .as_ref()
+            .is_some_and(agent::Declared::valid)
+        {
+            update.declared_at = pending.at;
+            update.declared = pending.declared;
+        }
         send(update)?;
         unlink(&self.dir, PENDING)
     }
@@ -287,7 +307,13 @@ mod tests {
             Self { record, path }
         }
         fn stage(&self) {
-            Relay::stage(&self.path, &self.record.session, briefing()).unwrap();
+            Relay::stage(
+                &self.path,
+                &self.record.session,
+                briefing(),
+                Default::default(),
+            )
+            .unwrap();
         }
     }
 
@@ -304,6 +330,34 @@ mod tests {
             next: "Review".into(),
             milestones: vec![],
         }
+    }
+
+    #[test]
+    fn a_queued_report_keeps_its_waits_and_to_dos() {
+        let f = Fixture::new();
+        let declared = agent::Declared {
+            waits: vec![agent::Wait {
+                on: agent::WaitOn::Pipeline,
+                target: "https://gitlab.example.com/g/app/-/pipelines/7".into(),
+                note: "e2e".into(),
+            }],
+            todos: vec!["Test the build by hand".into()],
+            tickets: vec!["PTT-128".into()],
+        };
+        Relay::stage(&f.path, &f.record.session, briefing(), declared.clone()).unwrap();
+        let relay = Relay::prepare(&f.record).unwrap();
+        relay
+            .flush(&f.record, |r| {
+                assert_eq!(r.declared, Some(declared.clone()));
+                assert_eq!(r.declared_at, r.briefing_at);
+                assert!(r.lineage.pids.is_empty() && r.valid());
+                Ok(())
+            })
+            .unwrap();
+        // Anything over the limits is refused when queued, like a bad briefing.
+        let mut excessive = declared;
+        excessive.todos = vec!["x".into(); 6];
+        assert!(Relay::stage(&f.path, &f.record.session, briefing(), excessive).is_err());
     }
 
     #[test]
@@ -333,7 +387,7 @@ mod tests {
     #[test]
     fn refuses_wrong_sessions_and_isolates_panes_and_origins() {
         let f = Fixture::new();
-        assert!(Relay::stage(&f.path, "other-session", briefing()).is_err());
+        assert!(Relay::stage(&f.path, "other-session", briefing(), Default::default()).is_err());
         for change in 0..3 {
             let mut other = f.record.clone();
             match change {
@@ -367,7 +421,7 @@ mod tests {
         f.stage();
         let relay = Relay::prepare(&f.record).unwrap();
         assert!(Relay::prepare(&f.record).is_err());
-        assert!(Relay::stage(&f.path, &f.record.session, briefing()).is_err());
+        assert!(Relay::stage(&f.path, &f.record.session, briefing(), Default::default()).is_err());
         assert!(
             relay
                 .flush(&f.record, |_| Err(io::Error::other("offline")))
@@ -377,7 +431,7 @@ mod tests {
         drop(relay);
         let mut latest = briefing();
         latest.summary = "New progress".into();
-        Relay::stage(&f.path, &f.record.session, latest).unwrap();
+        Relay::stage(&f.path, &f.record.session, latest, Default::default()).unwrap();
         Relay::prepare(&f.record)
             .unwrap()
             .flush(&f.record, |r| {
@@ -425,10 +479,10 @@ mod tests {
         );
         let staging = parent.join("staging.json");
         symlink(&target, &staging).unwrap();
-        assert!(Relay::stage(&f.path, &f.record.session, briefing()).is_err());
+        assert!(Relay::stage(&f.path, &f.record.session, briefing(), Default::default()).is_err());
         std::fs::remove_file(&staging).unwrap();
         std::fs::hard_link(&target, &staging).unwrap();
-        assert!(Relay::stage(&f.path, &f.record.session, briefing()).is_err());
+        assert!(Relay::stage(&f.path, &f.record.session, briefing(), Default::default()).is_err());
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
             "do not read or change"

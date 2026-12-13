@@ -47,6 +47,148 @@ impl Briefing {
     }
 }
 
+/// What a session waits for, in a form a program can act on.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitOn {
+    Pipeline,
+    Review,
+    /// The user has to do or decide something.
+    User,
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+impl WaitOn {
+    pub fn label(self) -> &'static str {
+        match self {
+            WaitOn::Pipeline => "a pipeline",
+            WaitOn::Review => "review",
+            WaitOn::User => "you",
+            WaitOn::Other => "something else",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Wait {
+    #[serde(default)]
+    pub on: WaitOn,
+    /// What exactly: preferably the pipeline's or merge request's address.
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// The structured part of an agent's report. Like the briefing it is the agent's claim, not
+/// an observation, and each report replaces the previous one.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Declared {
+    #[serde(default)]
+    pub waits: Vec<Wait>,
+    /// Things only the user can do, such as testing a build by hand.
+    #[serde(default)]
+    pub todos: Vec<String>,
+    /// Issue keys this session's work is for.
+    #[serde(default)]
+    pub tickets: Vec<String>,
+}
+
+impl Declared {
+    pub fn valid(&self) -> bool {
+        self.waits.len() <= 5
+            && self
+                .waits
+                .iter()
+                .all(|w| valid_text(&w.target, 512) && valid_text(&w.note, 300))
+            && self.todos.len() <= 5
+            && self
+                .todos
+                .iter()
+                .all(|t| !t.is_empty() && valid_text(t, 300))
+            && self.tickets.len() <= 8
+            && self
+                .tickets
+                .iter()
+                .all(|t| !t.is_empty() && valid_text(t, 64))
+    }
+}
+
+/// One report as an agent writes it: the briefing plus the optional structured fields. The
+/// briefing must be right; the extras are trimmed to what fits, because a report that is
+/// rejected is lost, and losing the briefing over an oversized note helps nobody.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Report {
+    pub title: String,
+    pub summary: String,
+    #[serde(default)]
+    pub next: String,
+    #[serde(default)]
+    pub milestones: Vec<String>,
+    #[serde(default)]
+    pub waits: Vec<Wait>,
+    #[serde(default)]
+    pub todos: Vec<String>,
+    #[serde(default)]
+    pub tickets: Vec<String>,
+}
+
+impl Report {
+    pub fn split(self) -> (Briefing, Declared) {
+        // Whole characters, at most `max` bytes, single line.
+        let fit = |text: &str, max: usize| {
+            let mut out = String::new();
+            for c in text.trim().chars().filter(|c| !c.is_control()) {
+                if out.len() + c.len_utf8() > max {
+                    break;
+                }
+                out.push(c);
+            }
+            out
+        };
+        let declared = Declared {
+            waits: self
+                .waits
+                .iter()
+                .take(5)
+                .map(|w| Wait {
+                    on: w.on,
+                    // A cut-off address points somewhere else; better none.
+                    target: Some(w.target.trim())
+                        .filter(|t| valid_text(t, 512))
+                        .unwrap_or_default()
+                        .to_owned(),
+                    note: fit(&w.note, 300),
+                })
+                .collect(),
+            todos: self
+                .todos
+                .iter()
+                .map(|t| fit(t, 300))
+                .filter(|t| !t.is_empty())
+                .take(5)
+                .collect(),
+            tickets: self
+                .tickets
+                .iter()
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty() && valid_text(t, 64))
+                .take(8)
+                .collect(),
+        };
+        let briefing = Briefing {
+            title: self.title,
+            summary: self.summary,
+            next: self.next,
+            milestones: self.milestones,
+        };
+        (briefing, declared)
+    }
+}
+
 fn valid_text(s: &str, max: usize) -> bool {
     s.len() <= max && !s.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
 }
@@ -188,6 +330,12 @@ pub struct Record {
     pub briefing: Option<Briefing>,
     #[serde(default)]
     pub briefing_at: u64,
+    /// Outside `briefing`, whose schema is closed: a build that predates this field still
+    /// accepts the report and merely loses the extras.
+    #[serde(default)]
+    pub declared: Option<Declared>,
+    #[serde(default)]
+    pub declared_at: u64,
     #[serde(default)]
     pub background: Option<Background>,
     #[serde(default)]
@@ -240,6 +388,7 @@ impl Record {
             && valid_text(&self.prompt, 8192)
             && valid_text(&self.response, 8192)
             && self.briefing.as_ref().is_none_or(Briefing::valid)
+            && self.declared.as_ref().is_none_or(Declared::valid)
             && self
                 .background
                 .as_ref()
@@ -313,6 +462,10 @@ impl Store {
             if incoming.briefing_at > old.briefing_at {
                 old.briefing = incoming.briefing;
                 old.briefing_at = incoming.briefing_at;
+            }
+            if incoming.declared_at > old.declared_at {
+                old.declared = incoming.declared;
+                old.declared_at = incoming.declared_at;
             }
             if incoming.background_at > old.background_at {
                 old.background = incoming.background;
@@ -568,6 +721,8 @@ pub fn hook(
         response_at: 0,
         briefing: None,
         briefing_at: 0,
+        declared: None,
+        declared_at: 0,
         background: None,
         background_at: 0,
         dismissed: 0,
@@ -998,6 +1153,68 @@ mod tests {
             .is_none()
         );
     }
+    #[test]
+    fn a_report_keeps_its_briefing_strict_and_trims_the_structured_extras() {
+        let report: Report = serde_json::from_value(serde_json::json!({
+            "title":"PTT-128: Dashboard", "summary":"Merge request opened.", "next":"Waiting for CI.",
+            "waits":[
+                {"on":"pipeline", "target":"https://gitlab.example.com/g/app/-/pipelines/7", "note":"e2e"},
+                {"on":"a_kind_from_the_future", "note":"  spaced \n out  "},
+                {"target":"x".repeat(600)},
+                {}, {}, {"on":"user"}
+            ],
+            "todos":["  Test the build by hand  ", "", "é".repeat(200), "4", "5", "6", "7"],
+            "tickets":["PTT-128", " ", "PTT-140"]
+        }))
+        .unwrap();
+        let (briefing, declared) = report.split();
+        assert!(briefing.valid() && declared.valid());
+        assert_eq!(briefing.next, "Waiting for CI.");
+        assert_eq!(declared.waits.len(), 5, "the sixth wait is dropped");
+        assert_eq!(declared.waits[0].on, WaitOn::Pipeline);
+        assert_eq!(
+            (declared.waits[1].on, declared.waits[1].note.as_str()),
+            (WaitOn::Other, "spaced  out")
+        );
+        assert_eq!(
+            declared.waits[2].target, "",
+            "an over-long address is dropped, not cut"
+        );
+        assert_eq!(declared.todos.len(), 5);
+        assert_eq!(declared.todos[0], "Test the build by hand");
+        assert_eq!(declared.todos[1].len(), 300, "cut at a character boundary");
+        assert_eq!(declared.tickets, ["PTT-128", "PTT-140"]);
+        // A misspelled field is still an error the agent sees, as before.
+        assert!(
+            serde_json::from_str::<Report>(r#"{"title":"t","summary":"s","todo":["x"]}"#).is_err()
+        );
+
+        // Reports replace each other, and a build without the field keeps the briefing.
+        let mut store = Store::default();
+        let mut first = sample();
+        first.briefing = Some(briefing);
+        first.briefing_at = first.state_at + 1;
+        first.declared = Some(declared.clone());
+        first.declared_at = first.briefing_at;
+        store.merge(sample());
+        store.merge(first.clone());
+        assert_eq!(store.records[&first.key()].declared, Some(declared));
+        let mut second = first.clone();
+        second.declared = Some(Declared::default());
+        second.declared_at += 1;
+        store.merge(second);
+        store.merge(first.clone());
+        assert_eq!(
+            store.records[&first.key()].declared,
+            Some(Declared::default())
+        );
+        let mut old = serde_json::to_value(Message::Record(first)).unwrap();
+        old["record"].as_object_mut().unwrap().remove("declared");
+        old["record"].as_object_mut().unwrap().remove("declared_at");
+        let old = Message::parse(&old.to_string()).unwrap();
+        assert!(old.briefing.is_some() && old.declared.is_none());
+    }
+
     #[test]
     fn rejects_malformed_briefings() {
         let mut r = sample();

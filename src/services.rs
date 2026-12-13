@@ -386,7 +386,12 @@ pub fn stage<'a>(item: &Item, branches: impl IntoIterator<Item = &'a BranchState
     if reviewing {
         Stage::InReview
     } else if merged && !drafting {
-        Stage::Verifying
+        // Merged, and all that is left is what the user still has to do, if anything.
+        if item.open_todos() > 0 {
+            Stage::Verifying
+        } else {
+            Stage::Done
+        }
     } else {
         item.stage()
     }
@@ -1127,7 +1132,7 @@ mod tests {
                 vec![mr("merged", false), mr("opened", false)],
                 Stage::InReview,
             ),
-            (vec![mr("merged", false)], Stage::Verifying),
+            (vec![mr("merged", false)], Stage::Done),
             (
                 vec![mr("merged", false), mr("opened", true)],
                 Stage::InProgress,
@@ -1135,6 +1140,19 @@ mod tests {
         ] {
             assert_eq!(stage(&item, [&observed(mrs.clone())]), expected, "{mrs:?}");
         }
+        // Merged with something left for the user is not done yet.
+        let mut pending = item.clone();
+        pending.todos.push(crate::items::Todo {
+            id: "t".into(),
+            text: "Check it on the production host".into(),
+            done: false,
+            from: None,
+            created: 1,
+        });
+        let merged = observed(vec![mr("merged", false)]);
+        assert_eq!(stage(&pending, [&merged]), Stage::Verifying);
+        pending.todos[0].done = true;
+        assert_eq!(stage(&pending, [&merged]), Stage::Done);
         // Two branches: one merged, the other still in review.
         let both = [
             &observed(vec![mr("merged", false)]),

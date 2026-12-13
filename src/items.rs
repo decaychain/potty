@@ -14,6 +14,7 @@ const MAX_ITEMS: usize = 512;
 const MAX_MEMBERS: usize = 64;
 const MAX_BRANCHES: usize = 16;
 const MAX_TICKETS: usize = 16;
+const MAX_TODOS: usize = 32;
 const MAX_DETACHED: usize = 256;
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 /// Branches that many tasks pass through. Working on one says nothing about which item it is.
@@ -105,6 +106,20 @@ impl Branch {
     }
 }
 
+/// Something the user has to do for an item, such as testing a build by hand. It outlives the
+/// session that asked for it, and only the user ticks it off or removes it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Todo {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub done: bool,
+    /// The session that asked. `None` if the user wrote it.
+    #[serde(default)]
+    pub from: Option<Session>,
+    pub created: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Item {
     pub id: String,
@@ -117,6 +132,8 @@ pub struct Item {
     pub branches: Vec<Branch>,
     #[serde(default)]
     pub members: Vec<Member>,
+    #[serde(default)]
+    pub todos: Vec<Todo>,
     /// The user's choice of stage. Without one it follows from what is known; see `stage`.
     #[serde(default)]
     pub stage: Option<Stage>,
@@ -149,6 +166,36 @@ impl Item {
     pub fn has(&self, session: &Session) -> bool {
         self.members.iter().any(|m| &m.id == session)
     }
+    pub fn open_todos(&self) -> usize {
+        self.todos.iter().filter(|t| !t.done).count()
+    }
+    /// Whether this to-do is new to the item. One that was already ticked off stays known, so
+    /// an agent repeating it in every report cannot bring it back.
+    fn lacks_todo(&self, text: &str) -> bool {
+        let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+        !text.trim().is_empty() && !self.todos.iter().any(|t| same(&t.text, text))
+    }
+    /// Add a to-do if there is room, making some by dropping the oldest finished one.
+    fn add_todo(&mut self, text: &str, from: Option<Session>, now: u64) -> bool {
+        let text = text.trim();
+        if !self.lacks_todo(text) || text.len() > 300 || text.chars().any(char::is_control) {
+            return false;
+        }
+        if self.todos.len() >= MAX_TODOS {
+            match self.todos.iter().position(|t| t.done) {
+                Some(finished) => drop(self.todos.remove(finished)),
+                None => return false,
+            }
+        }
+        self.todos.push(Todo {
+            id: unique_id(),
+            text: text.to_owned(),
+            done: false,
+            from,
+            created: now,
+        });
+        true
+    }
     fn valid(&self) -> bool {
         !self.id.is_empty()
             && self.id.len() <= 128
@@ -160,6 +207,14 @@ impl Item {
                 .branches
                 .iter()
                 .all(|b| text(&b.repo, 4400) && !b.branch.is_empty() && text(&b.branch, 256))
+            && self.todos.len() <= MAX_TODOS
+            && self.todos.iter().all(|t| {
+                !t.id.is_empty()
+                    && t.id.len() <= 64
+                    && !t.text.is_empty()
+                    && text(&t.text, 300)
+                    && t.from.as_ref().is_none_or(Session::valid)
+            })
             && self.members.len() <= MAX_MEMBERS
             && self
                 .members
@@ -181,6 +236,19 @@ impl Item {
 
 fn text(s: &str, max: usize) -> bool {
     s.len() <= max && !s.chars().any(char::is_control)
+}
+
+/// The issue keys a session says its work is for, keeping only what looks like one.
+fn declared_tickets(record: &Record) -> Vec<String> {
+    let declared = record.declared.iter().flat_map(|d| &d.tickets);
+    declared
+        .filter(|key| tickets(key).first() == Some(key))
+        .cloned()
+        .collect()
+}
+
+fn declared_todos(record: &Record) -> &[String] {
+    record.declared.as_ref().map_or(&[], |d| &d.todos)
 }
 
 /// Issue keys such as `PTT-128`: capitals and digits, a dash, digits.
@@ -276,20 +344,39 @@ impl Snapshot {
                     && item.branches.len() < MAX_BRANCHES
                     && self.owner(b).is_none()
             });
-            return (retitled || moved).then(|| Change::Touch {
+            let declares = (item.tickets.len() < MAX_TICKETS
+                && declared_tickets(record)
+                    .iter()
+                    .any(|t| !item.tickets.contains(t)))
+                || declared_todos(record).iter().any(|t| {
+                    item.lacks_todo(t)
+                        && (item.todos.len() < MAX_TODOS || item.todos.iter().any(|t| t.done))
+                });
+            return (retitled || moved || declares).then(|| Change::Touch {
                 item: item.id.clone(),
             });
         }
         if self.detached.contains(&session) {
             return None;
         }
-        let branch = branch?;
-        Some(match self.owner(&branch) {
-            Some(item) => Change::Join {
+        // The branch decides first: it is a fact, and what an agent declares is a claim.
+        if let Some(item) = branch.as_ref().and_then(|b| self.owner(b)) {
+            return Some(Change::Join {
                 item: item.id.clone(),
-            },
-            None => Change::Create,
-        })
+            });
+        }
+        // Then the tickets the session says it works on, if they point at one open item.
+        let declared = declared_tickets(record);
+        let mut ticketed = self
+            .items
+            .values()
+            .filter(|item| !item.closed && declared.iter().any(|t| item.tickets.contains(t)));
+        if let (Some(item), None) = (ticketed.next(), ticketed.next()) {
+            return Some(Change::Join {
+                item: item.id.clone(),
+            });
+        }
+        (branch.is_some() || !declared.is_empty()).then_some(Change::Create)
     }
 
     fn commit(&mut self, change: Change, record: &Record) {
@@ -347,6 +434,14 @@ impl Snapshot {
             item.branches.push(branch);
         }
         item.retag();
+        for ticket in declared_tickets(record) {
+            if !item.tickets.contains(&ticket) && item.tickets.len() < MAX_TICKETS {
+                item.tickets.push(ticket);
+            }
+        }
+        for todo in declared_todos(record) {
+            item.add_todo(todo, Some(Session::of(record)), now);
+        }
         item.updated = now;
         self.evict();
     }
@@ -392,6 +487,21 @@ pub enum Edit {
     Rename {
         id: String,
         name: String,
+    },
+    /// A to-do the user wrote themselves.
+    AddTodo {
+        id: String,
+        text: String,
+    },
+    /// Tick a to-do off, or untick it.
+    Todo {
+        id: String,
+        todo: String,
+        done: bool,
+    },
+    RemoveTodo {
+        id: String,
+        todo: String,
     },
     Stage {
         id: String,
@@ -577,6 +687,26 @@ impl Repository {
                     let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
                     item.name = name.trim().to_owned();
                     item.retag();
+                    item.updated = now;
+                }
+                Edit::AddTodo { id, text } => {
+                    let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
+                    if !item.add_todo(text, None, now) {
+                        return Err(io::Error::other(
+                            "That to-do is empty, already listed, or the item has too many",
+                        ));
+                    }
+                    item.updated = now;
+                }
+                Edit::Todo { id, todo, done } => {
+                    let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
+                    let entry = item.todos.iter_mut().find(|t| &t.id == todo);
+                    entry.ok_or_else(missing)?.done = *done;
+                    item.updated = now;
+                }
+                Edit::RemoveTodo { id, todo } => {
+                    let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
+                    item.todos.retain(|t| &t.id != todo);
                     item.updated = now;
                 }
                 Edit::Stage { id, stage } => {
@@ -849,6 +979,143 @@ mod tests {
         };
         assert!(repo.apply(&gone).is_err());
         assert_eq!(repo.snapshot.item_of(&Session::of(&a)).unwrap().id, one);
+    }
+
+    fn declaring(mut record: Record, tickets: &[&str], todos: &[&str]) -> Record {
+        record.declared = Some(agent::Declared {
+            waits: Vec::new(),
+            todos: todos.iter().map(|s| s.to_string()).collect(),
+            tickets: tickets.iter().map(|s| s.to_string()).collect(),
+        });
+        record.declared_at = record.state_at;
+        record
+    }
+
+    #[test]
+    fn to_dos_outlive_their_session_and_only_the_user_ticks_them_off() {
+        let temp = Temp::new();
+        let mut repo = temp.repo();
+        let a = session("a", "laptop", "feature/PTT-128-dashboard");
+        let test = "Test the build by hand on the staging box";
+        assert!(repo.observe(&declaring(a.clone(), &[], &[test])).unwrap());
+        let (id, todo) = {
+            let item = only(&repo);
+            assert_eq!(item.open_todos(), 1);
+            assert_eq!(item.todos[0].from, Some(Session::of(&a)));
+            (item.id.clone(), item.todos[0].id.clone())
+        };
+        // Repeating it in the next report, even respelled, adds nothing.
+        assert!(!repo.observe(&declaring(a.clone(), &[], &[test])).unwrap());
+        let shouted = test.to_uppercase();
+        assert!(
+            !repo
+                .observe(&declaring(a.clone(), &[], &[&shouted]))
+                .unwrap()
+        );
+        // Leaving it out does not withdraw it: an agent that forgets must not lose it for you.
+        assert!(!repo.observe(&declaring(a.clone(), &[], &[])).unwrap());
+        assert_eq!(only(&repo).open_todos(), 1);
+
+        repo.apply(&Edit::Todo {
+            id: id.clone(),
+            todo: todo.clone(),
+            done: true,
+        })
+        .unwrap();
+        assert_eq!(only(&repo).open_todos(), 0);
+        // Once ticked off, the agent repeating it does not bring it back.
+        assert!(!repo.observe(&declaring(a.clone(), &[], &[test])).unwrap());
+        assert_eq!((only(&repo).todos.len(), only(&repo).open_todos()), (1, 0));
+
+        // The user adds their own, and cannot add the same one twice.
+        let own = Edit::AddTodo {
+            id: id.clone(),
+            text: "  Tell the reviewer about the tab order ".into(),
+        };
+        repo.apply(&own).unwrap();
+        assert!(repo.apply(&own).is_err());
+        let item = only(&repo);
+        assert_eq!(item.todos[1].text, "Tell the reviewer about the tab order");
+        assert_eq!((item.todos[1].from.as_ref(), item.open_todos()), (None, 1));
+        repo.apply(&Edit::RemoveTodo {
+            id: id.clone(),
+            todo,
+        })
+        .unwrap();
+        assert_eq!(only(&repo).todos.len(), 1);
+        assert_eq!(temp.repo().snapshot, repo.snapshot);
+
+        // A full list makes room by dropping a finished to-do, never an open one.
+        for n in 0..MAX_TODOS + 3 {
+            let text = format!("Step {n}");
+            repo.observe(&declaring(a.clone(), &[], &[&text])).unwrap();
+        }
+        assert_eq!(only(&repo).todos.len(), MAX_TODOS);
+        assert_eq!(only(&repo).open_todos(), MAX_TODOS);
+        assert!(
+            !repo
+                .observe(&declaring(a.clone(), &[], &["One more"]))
+                .unwrap()
+        );
+        // A sub-agent's report does not reach the item.
+        let mut child = declaring(
+            session("c", "laptop", "feature/PTT-128-dashboard"),
+            &[],
+            &["x"],
+        );
+        child.parent = Some(Parent {
+            tool: Tool::Claude,
+            session: "a".into(),
+        });
+        child.parent_at = 1;
+        assert!(!repo.observe(&child).unwrap());
+    }
+
+    #[test]
+    fn declared_tickets_place_sessions_that_no_branch_places() {
+        let temp = Temp::new();
+        let mut repo = temp.repo();
+        // On main, nothing but the declared ticket says what this session is for.
+        let first = declaring(
+            session("a", "laptop", "main"),
+            &["PTT-200", "not a key"],
+            &[],
+        );
+        assert!(repo.observe(&first).unwrap());
+        let item = only(&repo);
+        assert_eq!(
+            (item.tickets.clone(), item.branches.len()),
+            (vec!["PTT-200".to_owned()], 0)
+        );
+        // A second session declaring it joins, wherever it runs.
+        let second = declaring(session("b", "build-host", "main"), &["PTT-200"], &[]);
+        assert!(repo.observe(&second).unwrap());
+        assert_eq!(only(&repo).members.len(), 2);
+        // A member declaring a further ticket adds it to the item.
+        let both = declaring(session("a", "laptop", "main"), &["PTT-200", "PTT-201"], &[]);
+        assert!(repo.observe(&both).unwrap());
+        assert_eq!(only(&repo).tickets, ["PTT-200", "PTT-201"]);
+        assert!(!repo.observe(&both).unwrap());
+
+        // The branch outranks the declaration: this session is on another item's branch.
+        repo.observe(&session("c", "laptop", "feature/other"))
+            .unwrap();
+        let claims = declaring(session("d", "laptop", "feature/other"), &["PTT-200"], &[]);
+        repo.observe(&claims).unwrap();
+        let other = repo.snapshot.item_of(&Session::of(&claims)).unwrap();
+        assert_eq!(other.members.len(), 2);
+        // Having joined by branch, its declared ticket is now on both open items, so a later
+        // session declaring only that ticket is ambiguous and gets an item of its own.
+        assert_eq!(other.tickets, ["PTT-200"]);
+        let late = declaring(session("e", "laptop", "main"), &["PTT-200"], &[]);
+        assert!(repo.observe(&late).unwrap());
+        assert_eq!(repo.snapshot.items.len(), 3);
+        // Without a branch or a usable ticket there is still no item.
+        assert!(
+            !repo
+                .observe(&declaring(session("f", "laptop", "main"), &["nope"], &[]))
+                .unwrap()
+        );
     }
 
     #[test]

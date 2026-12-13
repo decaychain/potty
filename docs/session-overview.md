@@ -149,6 +149,9 @@ potty-notify --tool claude --briefing --session 'SESSION-ID' <<'JSON'
 JSON
 ```
 
+A report can also carry `waits`, `todos` and `tickets`, which feed
+[work items](work-items.md#what-agents-declare).
+
 Wire limits are UTF-8 bytes: title 120, summary 1200, next 600, and five milestones of 300 each.
 These compatibility ceilings are not writing targets; the skill requests the shorter form above.
 Reports replace the previous briefing, including milestones. Invalid reports return a nonzero

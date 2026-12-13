@@ -106,6 +106,17 @@ impl WorkState {
     }
 }
 
+/// What only a live session's row has, beyond the briefing every row shows.
+#[derive(Clone, Copy, Default)]
+struct RowExtras<'a> {
+    /// Background tasks reported at the last turn end, and when.
+    background_tasks: Option<(&'a potty::agent::Background, u64)>,
+    /// Sub-agents that have not ended, and how many of them are busy.
+    subagents: (usize, usize),
+    /// Waits and to-dos the session declared, as display lines.
+    declared: &'a [String],
+}
+
 struct SampleSession<'a> {
     id: &'a str,
     title: &'a str,
@@ -274,8 +285,10 @@ pub struct Overview {
     observed_branches:
         std::collections::BTreeMap<potty::items::Branch, potty::services::BranchState>,
     observed_tickets: std::collections::BTreeMap<String, potty::services::TicketState>,
-    /// The item being renamed and its draft name.
-    item_editor: Option<(String, String)>,
+    /// The item with an open text field, the draft, and whether it is a new to-do (else the
+    /// item's name).
+    item_editor: Option<(String, String, bool)>,
+    show_closed: bool,
     item_editor_visible: bool,
 }
 
@@ -706,6 +719,9 @@ impl Overview {
                     if !self.demo {
                         ui.checkbox(&mut self.show_ended, "Show ended sessions");
                     }
+                    if self.items.is_some() {
+                        ui.checkbox(&mut self.show_closed, "Show closed items");
+                    }
                     if self.demo && ui.button("Reset sample sessions").clicked() {
                         self.dismissed.clear();
                         self.temporary_dock.clear();
@@ -813,7 +829,7 @@ impl Overview {
                 for session in SAMPLES {
                     if self.matches(session, self.filter) && !self.is_docked(session.id) {
                         ui.push_id(session.id, |ui| {
-                            self.row(ui, session, "Agent briefing", false, None, (0, 0))
+                            self.row(ui, session, "Agent briefing", false, RowExtras::default())
                         });
                     }
                 }
@@ -1172,8 +1188,7 @@ impl Overview {
                     &row,
                     "Last recorded briefing",
                     briefing.is_none(),
-                    None,
-                    (0, 0),
+                    RowExtras::default(),
                 )
             });
             if self.reveal_item.as_deref() == Some(&key)
@@ -1703,9 +1718,26 @@ impl Overview {
             .as_ref()
             .filter(|b| b.tasks > 0 && r.state != State::Ended)
             .map(|b| (b, r.background_at));
+        // What the session itself declared. Its to-dos are on its item's card, if it has one.
+        let mut declared: Vec<String> = fresh_waits(r).iter().map(|w| wait_line(r, w)).collect();
+        if self.item_of(r).is_none() {
+            let todos = r.declared.iter().flat_map(|d| &d.todos);
+            declared.extend(todos.map(|todo| format!("For you: {todo}")));
+        }
         let response = ui.push_id(&key, |ui| {
-            let mut draw =
-                |ui: &mut egui::Ui| self.row(ui, &row, source, prompt_only, background, subagents);
+            let mut draw = |ui: &mut egui::Ui| {
+                self.row(
+                    ui,
+                    &row,
+                    source,
+                    prompt_only,
+                    RowExtras {
+                        background_tasks: background,
+                        subagents,
+                        declared: &declared,
+                    },
+                )
+            };
             if depth == 0 {
                 return draw(ui);
             }
@@ -1793,7 +1825,7 @@ impl Overview {
             .values()
             .filter(|item| {
                 groups.contains_key(item.id.as_str())
-                    || (!item.closed && self.filter == Filter::All)
+                    || ((!item.closed || self.show_closed) && self.filter == Filter::All)
             })
             .collect();
         order.sort_by_key(|item| match groups.get(item.id.as_str()) {
@@ -1853,9 +1885,16 @@ impl Overview {
         live: &[&potty::agent::Record],
     ) -> bool {
         use potty::agent::State;
+        use potty::agent::WaitOn;
         use potty::items::{Edit, Stage};
         let collapsed = self.collapsed_items.contains(&item.id);
         let has = |state: State| live.iter().any(|r| r.state == state);
+        let waits = |on: Option<WaitOn>| {
+            live.iter()
+                .flat_map(|r| fresh_waits(r))
+                .any(|w| on.is_none_or(|on| w.on == on))
+        };
+        let blue = crate::chrome_blue();
         // Who has to act next, as far as the sessions (sub-agents included) can tell.
         let observed: Vec<&potty::services::BranchState> = item
             .branches
@@ -1867,13 +1906,24 @@ impl Overview {
         } else {
             waiting_on(&observed)
         };
-        let (ball, ball_color) = if has(State::NeedsYou) {
+        let (ball, ball_color) = if has(State::NeedsYou)
+            || (!item.closed && item.open_todos() > 0)
+            || waits(Some(WaitOn::User))
+        {
+            // Something only the user can do is open, whatever the agents are up to.
             ("Needs you", chrome_warn())
         } else if has(State::Working) {
             ("Agent working", chrome_accent())
         } else if let Some(waiting) = waiting {
             // With no agent busy, what the services show says more than "response ready".
             waiting
+        } else if waits(Some(WaitOn::Pipeline)) {
+            // Nothing observed: fall back on what the agents say they wait for.
+            ("Waiting on CI", blue)
+        } else if waits(Some(WaitOn::Review)) {
+            ("Waiting on reviewer", blue)
+        } else if waits(None) {
+            ("Waiting", blue)
         } else if has(State::ResponseReady) {
             ("Response ready", WorkState::ResponseReady.color())
         } else if live.is_empty() {
@@ -1885,7 +1935,7 @@ impl Overview {
         let sessions = live.iter().filter(|r| r.parent.is_none()).count();
         let mut editor = self
             .item_editor
-            .take_if(|(id, _)| id == &item.id && !collapsed);
+            .take_if(|(id, ..)| id == &item.id && !collapsed);
         let mut edit = None;
         let mut stop_editing = false;
         let fill = ui.painter().add(egui::Shape::Noop);
@@ -2009,15 +2059,76 @@ impl Overview {
                         };
                         observed_lines(ui, branch, state);
                     }
+                    for record in live {
+                        for wait in fresh_waits(record) {
+                            let line = wait_line(record, wait);
+                            let hover = if wait.target.is_empty() {
+                                line.clone()
+                            } else {
+                                format!("{line}\n{}", wait.target)
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(line).small().color(chrome_muted()),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(hover);
+                        }
+                    }
+                    // Open to-dos always show; finished ones only on the unfolded card.
+                    let todos: Vec<&potty::items::Todo> = item
+                        .todos
+                        .iter()
+                        .filter(|todo| !todo.done || !collapsed)
+                        .collect();
+                    if !todos.is_empty() {
+                        ui.label(
+                            egui::RichText::new("For you")
+                                .small()
+                                .strong()
+                                .color(chrome_muted()),
+                        );
+                    }
+                    for todo in todos {
+                        let mut done = todo.done;
+                        let mut text = egui::RichText::new(&todo.text);
+                        if todo.done {
+                            text = text.strikethrough().color(chrome_muted());
+                        }
+                        let who = match &todo.from {
+                            Some(session) => format!("Asked by {}", tool_name(session.tool)),
+                            None => "Added by you".to_owned(),
+                        };
+                        let response = ui
+                            .checkbox(&mut done, text)
+                            .on_hover_text(format!("{who}. Right-click to remove."));
+                        if response.changed() {
+                            edit = Some(Edit::Todo {
+                                id: item.id.clone(),
+                                todo: todo.id.clone(),
+                                done,
+                            });
+                        }
+                        response.context_menu(|ui| {
+                            if ui.button("Remove to-do").clicked() {
+                                edit = Some(Edit::RemoveTodo {
+                                    id: item.id.clone(),
+                                    todo: todo.id.clone(),
+                                });
+                                ui.close();
+                            }
+                        });
+                    }
                     if collapsed {
                         return;
                     }
-                    if let Some((_, name)) = &mut editor {
+                    if let Some((_, name, todo)) = &mut editor {
                         self.item_editor_visible = true;
                         let field = ui.add(
                             egui::TextEdit::singleline(name)
-                                .hint_text("Name")
-                                .char_limit(120)
+                                .hint_text(if *todo { "To-do for you" } else { "Name" })
+                                .char_limit(if *todo { 300 } else { 120 })
                                 .desired_width(f32::INFINITY),
                         );
                         let enter =
@@ -2028,9 +2139,16 @@ impl Overview {
                         }
                         ui.horizontal(|ui| {
                             if ui.small_button("Save").clicked() || enter {
-                                edit = Some(Edit::Rename {
-                                    id: item.id.clone(),
-                                    name: name.clone(),
+                                edit = Some(if *todo {
+                                    Edit::AddTodo {
+                                        id: item.id.clone(),
+                                        text: name.clone(),
+                                    }
+                                } else {
+                                    Edit::Rename {
+                                        id: item.id.clone(),
+                                        name: name.clone(),
+                                    }
                                 });
                                 stop_editing = true;
                             }
@@ -2044,7 +2162,10 @@ impl Overview {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.spacing_mut().button_padding.x = 4.0;
                         if ui.small_button("Rename").clicked() {
-                            editor = Some((item.id.clone(), item.name.clone()));
+                            editor = Some((item.id.clone(), item.name.clone(), false));
+                        }
+                        if ui.small_button("Add to-do").clicked() {
+                            editor = Some((item.id.clone(), String::new(), true));
                         }
                         ui.menu_button(egui::RichText::new("Stage").small(), |ui| {
                             let choices = [(None, "Automatic")]
@@ -2172,9 +2293,13 @@ impl Overview {
         session: &SampleSession,
         source: &str,
         prompt_only: bool,
-        background_tasks: Option<(&potty::agent::Background, u64)>,
-        subagents: (usize, usize),
+        extras: RowExtras,
     ) -> egui::Response {
+        let RowExtras {
+            background_tasks,
+            subagents,
+            declared,
+        } = extras;
         let expanded = self.expanded.as_deref() == Some(session.id);
         let linked = self.locations.get(session.id).copied();
         let focused = linked.is_some() && linked == self.focused_pane;
@@ -2343,6 +2468,18 @@ impl Overview {
                         for milestone in session.milestones {
                             ui.add(egui::Label::new(format!("- {milestone}")).wrap());
                         }
+                        if !declared.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("Declared by the agent")
+                                    .small()
+                                    .strong()
+                                    .color(chrome_muted()),
+                            );
+                        }
+                        for line in declared {
+                            ui.add(egui::Label::new(format!("- {line}")).wrap());
+                        }
                         if let Some(prompt) = session.newer_prompt {
                             ui.add_space(6.0);
                             ui.label(
@@ -2396,6 +2533,38 @@ impl Overview {
         ui.separator();
         response
     }
+}
+
+fn tool_name(tool: potty::notify::Tool) -> &'static str {
+    match tool {
+        potty::notify::Tool::Claude => "Claude",
+        potty::notify::Tool::Codex => "Codex",
+        _ => "an agent",
+    }
+}
+
+/// The waits a session declared that still stand: not while it works again, and not if the
+/// user has prompted it since the report.
+fn fresh_waits(record: &potty::agent::Record) -> &[potty::agent::Wait] {
+    use potty::agent::State;
+    match &record.declared {
+        Some(declared)
+            if !matches!(record.state, State::Working | State::Ended)
+                && record.declared_at >= record.prompt_at =>
+        {
+            &declared.waits
+        }
+        _ => &[],
+    }
+}
+
+fn wait_line(record: &potty::agent::Record, wait: &potty::agent::Wait) -> String {
+    let mut line = format!("{} waits on {}", tool_name(record.tool), wait.on.label());
+    if !wait.note.is_empty() {
+        line.push_str(": ");
+        line.push_str(&wait.note);
+    }
+    line
 }
 
 /// What an item is waiting for according to its merge requests and pipelines, most urgent
@@ -3819,6 +3988,183 @@ mod tests {
         snapshot.items.get_mut("one").unwrap().branches.clear();
         overview.set_items(Some(snapshot));
         assert!(overview.observed_branches.is_empty() && overview.observed_tickets.len() == 1);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn to_dos_and_declared_waits_show_on_the_card_and_decide_who_has_the_ball() {
+        use potty::agent::{Declared, State, Wait, WaitOn};
+        use potty::items::{Edit, Item, Member, Session, Snapshot, Todo};
+        let mut overview = Overview::live();
+        overview.open = true;
+        let waiting = |on: WaitOn, note: &str| Declared {
+            waits: vec![Wait {
+                on,
+                target: "https://gitlab.example.com/g/app/-/pipelines/7".into(),
+                note: note.into(),
+            }],
+            todos: vec!["Ship it".into()],
+            tickets: Vec::new(),
+        };
+        // a: in the item, idle after reporting a wait. u: in no item, with the same report.
+        for (session, pane) in [("a", 1), ("u", 2)] {
+            let mut record = live_session(session, pane);
+            record.state = State::ResponseReady;
+            record.declared = Some(waiting(WaitOn::Pipeline, "e2e suite"));
+            record.declared_at = record.prompt_at + 1;
+            overview.locations.insert(record.key(), pane);
+            overview.store.merge(record);
+        }
+        let (a, u) = (live_session("a", 1).key(), live_session("u", 2).key());
+        let todo = |id: &str, text: &str, done: bool| Todo {
+            id: id.into(),
+            text: text.into(),
+            done,
+            from: (id == "t1").then(|| Session::of(&live_session("a", 1))),
+            created: 1,
+        };
+        let mut snapshot = Snapshot::default();
+        snapshot.items.insert(
+            "one".into(),
+            Item {
+                id: "one".into(),
+                name: "New dashboard".into(),
+                members: vec![Member {
+                    id: Session::of(&live_session("a", 1)),
+                    title: String::new(),
+                }],
+                todos: vec![
+                    todo("t1", "Test the build by hand", false),
+                    todo("t2", "Answer the reviewer", true),
+                ],
+                created: 1,
+                updated: 1,
+                ..Item::default()
+            },
+        );
+        overview.set_items(Some(snapshot.clone()));
+
+        let ctx = egui::Context::default();
+        crate::apply_chrome_style(&ctx, 13.0);
+        let run = |overview: &mut Overview, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    overview.show(ctx);
+                },
+            )
+        };
+        let texts = |overview: &mut Overview| {
+            run(overview, vec![]);
+            let output = run(overview, vec![]);
+            let mut found = Vec::new();
+            for shape in &output.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    found.push((t.galley.job.text.clone(), t.visual_bounding_rect()));
+                }
+            }
+            found
+        };
+        let has = |texts: &[(String, egui::Rect)], text: &str| texts.iter().any(|(t, _)| t == text);
+        let click = |overview: &mut Overview, text: &str| {
+            let found = texts(overview);
+            let pos = found
+                .iter()
+                .find(|(t, _)| t == text)
+                .unwrap_or_else(|| panic!("Missing {text}"))
+                .1
+                .center();
+            run(overview, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                run(
+                    overview,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    }],
+                );
+            }
+        };
+
+        // An open to-do means the item needs the user, whatever else is going on.
+        let shown = texts(&mut overview);
+        for text in [
+            "For you",
+            "Test the build by hand",
+            "Answer the reviewer",
+            "Claude waits on a pipeline: e2e suite",
+        ] {
+            assert!(has(&shown, text), "Missing {text}");
+        }
+        let needs = |texts: &[(String, egui::Rect)]| has(texts, "Needs you");
+        assert!(needs(&shown) && !has(&shown, "Waiting on CI"));
+        // Ticking it asks for the edit; the store, not the panel, changes the item.
+        overview.actions.clear();
+        click(&mut overview, "Test the build by hand");
+        assert!(matches!(
+            overview.actions.pop(),
+            Some(OverviewAction::Item(Edit::Todo { id, todo, done: true })) if id == "one" && todo == "t1"
+        ));
+        snapshot.items.get_mut("one").unwrap().todos[0].done = true;
+        overview.set_items(Some(snapshot.clone()));
+        // With nothing left for the user and nothing observed, the agent's own wait speaks.
+        let shown = texts(&mut overview);
+        assert!(has(&shown, "Waiting on CI") && !needs(&shown));
+        // A wait on the user is the user's turn.
+        overview.store.records.get_mut(&a).unwrap().declared = Some(waiting(WaitOn::User, ""));
+        let shown = texts(&mut overview);
+        assert!(needs(&shown) && has(&shown, "Claude waits on you"));
+        // A wait stops counting once the session works again or was prompted after it.
+        overview.store.records.get_mut(&a).unwrap().state = State::Working;
+        let shown = texts(&mut overview);
+        assert!(has(&shown, "Agent working") && !has(&shown, "Claude waits on you"));
+        let record = overview.store.records.get_mut(&a).unwrap();
+        record.state = State::ResponseReady;
+        record.prompt_at = record.declared_at + 1;
+        let shown = texts(&mut overview);
+        assert!(!needs(&shown) && !has(&shown, "Claude waits on you"));
+
+        // Folded, a card keeps its open to-dos in view and drops the finished ones.
+        snapshot.items.get_mut("one").unwrap().todos[0].done = false;
+        overview.set_items(Some(snapshot.clone()));
+        overview.collapsed_items.insert("one".into());
+        let shown = texts(&mut overview);
+        assert!(has(&shown, "Test the build by hand") && !has(&shown, "Answer the reviewer"));
+        overview.collapsed_items.clear();
+
+        // Writing a to-do by hand.
+        click(&mut overview, "Add to-do");
+        texts(&mut overview);
+        assert!(overview.text_input_active());
+        run(&mut overview, vec![egui::Event::Text("Check prod".into())]);
+        click(&mut overview, "Save");
+        assert!(matches!(
+            overview.actions.pop(),
+            Some(OverviewAction::Item(Edit::AddTodo { id, text })) if id == "one" && text == "Check prod"
+        ));
+
+        // A session without an item shows what it declared in its own details.
+        overview.expanded = Some(u.clone());
+        let shown = texts(&mut overview);
+        for text in [
+            "Declared by the agent",
+            "- Claude waits on a pipeline: e2e suite",
+            "- For you: Ship it",
+        ] {
+            assert!(has(&shown, text), "Missing {text}");
+        }
+        // The member's own to-dos are on the card, not repeated in its row.
+        overview.expanded = Some(a.clone());
+        assert!(!has(&texts(&mut overview), "- For you: Ship it"));
     }
 
     #[test]
