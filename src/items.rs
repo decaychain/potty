@@ -80,7 +80,7 @@ pub struct Member {
 
 /// A branch an item owns. `repo` is the origin as `host/path`, which is the same on every
 /// host; a repository without one is named `host:path` and so stays local to that host.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Branch {
     pub repo: String,
     pub branch: String,

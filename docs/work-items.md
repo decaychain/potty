@@ -1,7 +1,7 @@
 # Work items
 
-> Status: **experimental**. This describes what is implemented. Merge request, pipeline and
-> ticket state, agent-declared waits and to-dos, and nudges are planned and not part of it.
+> Status: **experimental**. This describes what is implemented. Agent-declared waits, to-dos
+> for you, and nudges are planned and not part of it.
 
 A work item is the unit of work one layer above agent sessions: the thing a ticket, a branch,
 a merge request and several Claude Code or Codex sessions are all about. The session overview
@@ -52,8 +52,10 @@ its items stay on that host.
 
 The panel opens on **Items** when work items are enabled. Each item is a card showing its title,
 its tickets and branches, a five-step stage rail, and a line such as `In progress | 2 sessions`.
-At the top right the card says who has to act next, as far as its sessions and their sub-agents
-can tell: **Needs you**, **Agent working**, **Response ready**, **Idle**, or **No live session**.
+At the top right the card says who has to act next. A session that needs you or is working
+comes first: **Needs you**, **Agent working**. Otherwise the card reports what
+[GitLab shows](#observed-state), if anything. Failing that it falls back to the sessions:
+**Response ready**, **Idle**, or **No live session**.
 
 The item's live sessions are listed under the card exactly as in the Current view, with their
 sub-agents nested. Click the card to fold them away. A pane taking focus unfolds its item.
@@ -66,11 +68,106 @@ an empty item to assign sessions to.
 
 ### Stages
 
-Without a choice from you, an item is **Planned** while it has no member session and **In
-progress** once it has one. Nothing else is derived yet, so In review and Verifying are set by
-hand with **Stage**; **Automatic** hands the stage back. Closing an item, or setting it to Done,
-are the same thing. A closed item stays listed while one of its sessions is still listed, and
-is hidden after that. It still owns its branches.
+Without a choice from you, the stage follows from what is known:
+
+| Stage | When |
+|---|---|
+| Planned | No member session yet |
+| In progress | A member session, and no merge request out of draft |
+| In review | A merge request of one of its branches is open and not a draft |
+| Verifying | A merge request was merged and none is open |
+| Done | You closed the item |
+
+In review and Verifying need [observed state](#observed-state); without it, set them by hand
+with **Stage**. **Automatic** hands the stage back. A merged merge request does not close the
+item: it stays in Verifying until you close it. Closing an item and setting it to Done are the
+same thing. A closed item stays listed while one of its sessions is still listed, and is hidden
+after that. It still owns its branches.
+
+## Observed state
+
+Potty can ask GitLab for the merge requests and pipelines of an item's branches, and JIRA for
+the status of its tickets. These are facts from the services, shown on the card, and never taken
+from what an agent wrote.
+
+### Setting it up
+
+Create `services.toml` next to `potty.toml` (normally `~/.config/potty/services.toml`) and make
+it readable by you only (`chmod 600`); Potty refuses it otherwise. Potty never writes this file.
+
+```toml
+[[gitlab]]
+host = "gitlab.example.com"          # as in the repository's origin
+token = "glpat-..."                  # needs the read_api scope
+
+[[jira]]
+url = "https://jira.example.com"     # Data Center: a personal access token
+token = "..."
+projects = ["PTT", "OPS"]            # optional: the project keys this site holds
+
+[[jira]]
+url = "https://example.atlassian.net"   # Atlassian Cloud: account e-mail and API token
+email = "you@example.com"
+token = "..."
+```
+
+Instead of `token`, any entry can have `token_command`, a shell command that prints the token,
+so the file holds no secret:
+
+```toml
+[[gitlab]]
+host = "gitlab.example.com"
+token_command = "glab config get token --host gitlab.example.com"
+```
+
+The command runs once and again after the service refuses its token. It gets ten seconds and no
+terminal, so it cannot prompt. Edits to the file take effect within a few seconds. Unknown keys,
+a missing or doubled token, a GitLab `host` that is not a bare host name, and a JIRA `url` that
+is not `https://` are errors, shown at the top of the panel.
+
+### What is shown
+
+For each branch of an open item whose repository is on a configured GitLab host:
+
+- one line per merge request with that source branch that is open or merged (at most three),
+  such as `!482  pipeline running | 1 of 2 approvals | open threads`. The number links to the
+  merge request and its title is in the tooltip. Drafts and conflicts are named.
+- with no open merge request, the branch's latest pipeline.
+
+Each ticket key becomes a link to the ticket, followed by its JIRA status, with the summary in
+the tooltip. A request that failed is reported in place of the result, for example
+`GitLab refused the token for gitlab.example.com (401)`.
+
+With no session needing you or working, the card's label is the first of these that applies:
+
+| Label | When |
+|---|---|
+| CI failed | A current pipeline failed |
+| Waiting on CI | A current pipeline is running or pending |
+| Merge conflicts | An open merge request has conflicts |
+| Review comments | An open merge request has unresolved blocking threads |
+| Ready to merge | Every open, non-draft merge request is approved |
+| Waiting on reviewer | An open, non-draft merge request is not yet approved |
+
+"Current pipeline" means the head pipeline of each open merge request, else the branch's latest.
+"Approved" means somebody approved and no required approval is missing; a project that requires
+none is not treated as approved until someone has looked.
+
+### How it asks
+
+A background thread polls. An item with a listed session is refreshed every 45 seconds, any
+other open item every 5 minutes, and a branch with a running pipeline every 20 seconds.
+**Refresh** in the Items view asks again at once. Closed items are not polled. A branch costs
+one request, plus two per open merge request, or one more without any; a ticket costs one.
+
+Requests are made by running the system's `curl`, so Potty itself contains no HTTP or TLS code
+and your system certificates and proxy environment variables apply. `curl` must be on the
+`PATH`. Potty runs it with `~/.curlrc` ignored, HTTPS only, and no redirects followed. Tokens
+are passed on its standard input, never on its command line, and a token is only ever sent to
+the host it was configured for. Project paths and branch names are percent-encoded. Links are
+offered only when they are `https://` on the host that was asked.
+
+Observed state is kept in memory only and fetched again after a restart.
 
 ## Storage and privacy
 
@@ -110,3 +207,8 @@ does not enable it.
   is a new session and joins by its branch like any other.
 - An item lists only sessions the overview currently holds. Its other members are remembered in
   the file but not shown.
+- Only GitLab is asked about merge requests. A repository on GitHub or elsewhere gets no
+  observed state, and its stages are set by hand.
+- A merge request is found by its source branch in the project named by the repository's
+  `origin`. One opened from a fork towards another project is not found.
+- The number of unresolved threads is not shown, only that some block merging.

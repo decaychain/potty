@@ -270,6 +270,10 @@ pub struct Overview {
     /// Work items as last stored; `None` while the feature is off.
     items: Option<potty::items::Snapshot>,
     collapsed_items: std::collections::HashSet<String>,
+    /// What GitLab and JIRA last said about the items' branches and tickets.
+    observed_branches:
+        std::collections::BTreeMap<potty::items::Branch, potty::services::BranchState>,
+    observed_tickets: std::collections::BTreeMap<String, potty::services::TicketState>,
     /// The item being renamed and its draft name.
     item_editor: Option<(String, String)>,
     item_editor_visible: bool,
@@ -279,10 +283,15 @@ pub enum OverviewAction {
     Open(String),
     Dismiss(Box<potty::agent::Record>),
     EditContext(potty::contexts::Message),
-    OpenContext { owner: String, id: String },
+    OpenContext {
+        owner: String,
+        id: String,
+    },
     RefreshContexts,
     Item(potty::items::Edit),
     RefreshItems,
+    /// Ask GitLab and JIRA again now instead of waiting for the next poll.
+    RefreshObserved,
 }
 
 impl Overview {
@@ -325,10 +334,53 @@ impl Overview {
             }
             self.item_editor = None;
             self.collapsed_items.clear();
-            self.actions
-                .retain(|a| !matches!(a, OverviewAction::Item(_) | OverviewAction::RefreshItems));
+            self.actions.retain(|a| {
+                !matches!(
+                    a,
+                    OverviewAction::Item(_)
+                        | OverviewAction::RefreshItems
+                        | OverviewAction::RefreshObserved
+                )
+            });
         }
+        // Forget what was observed about branches and tickets no item has any more.
+        let (branches, tickets): (Vec<_>, Vec<_>) = items
+            .iter()
+            .flat_map(|snapshot| snapshot.items.values())
+            .map(|item| (&item.branches, &item.tickets))
+            .unzip();
+        self.observed_branches
+            .retain(|branch, _| branches.iter().any(|owned| owned.contains(branch)));
+        self.observed_tickets
+            .retain(|ticket, _| tickets.iter().any(|owned| owned.contains(ticket)));
         self.items = items;
+    }
+
+    /// Take in what the background watcher fetched.
+    pub fn observed(&mut self, update: potty::services::Update) {
+        use potty::services::Update;
+        const PREFIX: &str = "Services: ";
+        match update {
+            Update::Branch(branch, state) => {
+                self.observed_branches.insert(branch, state);
+            }
+            Update::Ticket(ticket, state) => {
+                self.observed_tickets.insert(ticket, state);
+            }
+            Update::Problem(Some(problem)) => {
+                self.context_error = Some(format!("{PREFIX}{problem}"));
+            }
+            // Fixed: clear that message, but not some other error shown meanwhile.
+            Update::Problem(None) => {
+                if self
+                    .context_error
+                    .as_ref()
+                    .is_some_and(|e| e.starts_with(PREFIX))
+                {
+                    self.context_error = None;
+                }
+            }
+        }
     }
 
     /// The views that list live sessions, as opposed to saved history.
@@ -1725,6 +1777,14 @@ impl Overview {
                         name: "New work item".into(),
                     }));
             }
+            if !(self.observed_branches.is_empty() && self.observed_tickets.is_empty())
+                && ui
+                    .small_button("Refresh")
+                    .on_hover_text("Ask GitLab and JIRA again now")
+                    .clicked()
+            {
+                self.actions.push(OverviewAction::RefreshObserved);
+            }
         });
         // Items with live sessions keep the session order; the rest follow, newest first. A
         // closed item stays listed for as long as one of its sessions is.
@@ -1797,10 +1857,23 @@ impl Overview {
         let collapsed = self.collapsed_items.contains(&item.id);
         let has = |state: State| live.iter().any(|r| r.state == state);
         // Who has to act next, as far as the sessions (sub-agents included) can tell.
+        let observed: Vec<&potty::services::BranchState> = item
+            .branches
+            .iter()
+            .filter_map(|branch| self.observed_branches.get(branch))
+            .collect();
+        let waiting = if item.closed {
+            None
+        } else {
+            waiting_on(&observed)
+        };
         let (ball, ball_color) = if has(State::NeedsYou) {
             ("Needs you", chrome_warn())
         } else if has(State::Working) {
             ("Agent working", chrome_accent())
+        } else if let Some(waiting) = waiting {
+            // With no agent busy, what the services show says more than "response ready".
+            waiting
         } else if has(State::ResponseReady) {
             ("Response ready", WorkState::ResponseReady.color())
         } else if live.is_empty() {
@@ -1808,7 +1881,7 @@ impl Overview {
         } else {
             ("Idle", chrome_muted())
         };
-        let stage = item.stage();
+        let stage = potty::services::stage(item, observed.iter().copied());
         let sessions = live.iter().filter(|r| r.parent.is_none()).count();
         let mut editor = self
             .item_editor
@@ -1857,11 +1930,28 @@ impl Overview {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             for ticket in &item.tickets {
-                                ui.label(
-                                    egui::RichText::new(ticket)
-                                        .small()
-                                        .color(crate::chrome_blue()),
-                                );
+                                let name = egui::RichText::new(ticket)
+                                    .small()
+                                    .color(crate::chrome_blue());
+                                let Some(state) = self.observed_tickets.get(ticket) else {
+                                    ui.label(name);
+                                    continue;
+                                };
+                                if let Some(error) = &state.error {
+                                    ui.label(name).on_hover_text(error);
+                                    continue;
+                                }
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.add(egui::Hyperlink::from_label_and_url(name, &state.url))
+                                    .on_hover_text(&state.summary);
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(egui::RichText::new(&state.status).small().color(
+                                    if state.done {
+                                        WorkState::Finished.color()
+                                    } else {
+                                        chrome_muted()
+                                    },
+                                ));
                             }
                             for branch in &item.branches {
                                 ui.add(
@@ -1909,6 +1999,16 @@ impl Overview {
                         .small()
                         .color(chrome_muted()),
                     );
+                    for (branch, state) in item.branches.iter().zip(
+                        item.branches
+                            .iter()
+                            .map(|branch| self.observed_branches.get(branch)),
+                    ) {
+                        let Some(state) = state else {
+                            continue;
+                        };
+                        observed_lines(ui, branch, state);
+                    }
                     if collapsed {
                         return;
                     }
@@ -2295,6 +2395,134 @@ impl Overview {
         }
         ui.separator();
         response
+    }
+}
+
+/// What an item is waiting for according to its merge requests and pipelines, most urgent
+/// first, or `None` if they say nothing.
+fn waiting_on(observed: &[&potty::services::BranchState]) -> Option<(&'static str, egui::Color32)> {
+    use potty::services::Phase;
+    let open = || {
+        observed
+            .iter()
+            .flat_map(|state| &state.merge_requests)
+            .filter(|mr| mr.open())
+    };
+    let pipeline = |phase| {
+        observed
+            .iter()
+            .flat_map(|state| state.pipelines())
+            .any(|p| p.phase() == phase)
+    };
+    let mut reviewed = open().filter(|mr| !mr.draft).peekable();
+    Some(if pipeline(Phase::Failed) {
+        ("CI failed", chrome_error())
+    } else if pipeline(Phase::Active) {
+        ("Waiting on CI", crate::chrome_blue())
+    } else if open().any(|mr| mr.conflicts) {
+        ("Merge conflicts", chrome_warn())
+    } else if open().any(|mr| !mr.threads_resolved) {
+        ("Review comments", chrome_warn())
+    } else if reviewed.peek().is_none() {
+        return None;
+    } else if reviewed.all(|mr| mr.approved()) {
+        ("Ready to merge", WorkState::Finished.color())
+    } else {
+        ("Waiting on reviewer", crate::chrome_blue())
+    })
+}
+
+/// The facts about one merge request that decide what happens next, in reading order.
+fn merge_request_detail(mr: &potty::services::MergeRequest) -> String {
+    if !mr.open() {
+        return mr.state.clone();
+    }
+    let mut parts = Vec::new();
+    if mr.draft {
+        parts.push("draft".to_owned());
+    }
+    parts.push(
+        mr.pipeline
+            .as_ref()
+            .map_or("no pipeline", |p| p.label())
+            .to_owned(),
+    );
+    match &mr.approvals {
+        Some(a) if a.required > 0 => {
+            parts.push(format!(
+                "{} of {} approvals",
+                a.given,
+                a.required.max(a.given)
+            ));
+        }
+        Some(a) if a.given == 1 => parts.push("1 approval".into()),
+        Some(a) if a.given > 1 => parts.push(format!("{} approvals", a.given)),
+        Some(_) => parts.push("no approvals".into()),
+        None => {}
+    }
+    if !mr.threads_resolved {
+        parts.push("open threads".into());
+    }
+    if mr.conflicts {
+        parts.push("conflicts".into());
+    }
+    parts.join(" | ")
+}
+
+/// One line per merge request of a branch that is open or merged; without an open one, the
+/// branch's own pipeline. A failure to ask is shown in their place.
+fn observed_lines(
+    ui: &mut egui::Ui,
+    branch: &potty::items::Branch,
+    state: &potty::services::BranchState,
+) {
+    use potty::services::Phase;
+    let small = |text: String, color| egui::RichText::new(text).small().color(color);
+    let link = |ui: &mut egui::Ui, text: String, url: &str| {
+        if url.is_empty() {
+            ui.label(small(text, crate::chrome_blue()))
+        } else {
+            ui.add(egui::Hyperlink::from_label_and_url(
+                small(text, crate::chrome_blue()),
+                url,
+            ))
+        }
+    };
+    let tone = |pipeline: Option<&potty::services::Pipeline>| match pipeline.map(|p| p.phase()) {
+        Some(Phase::Failed) => chrome_error(),
+        _ => chrome_muted(),
+    };
+    if let Some(error) = &state.error {
+        ui.add(egui::Label::new(small(error.clone(), chrome_error())).truncate())
+            .on_hover_text(format!("{} in {}: {error}", branch.branch, branch.repo));
+        return;
+    }
+    let shown = state
+        .merge_requests
+        .iter()
+        .filter(|mr| mr.open() || mr.state == "merged")
+        .take(3);
+    for mr in shown {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            link(ui, format!("!{}", mr.iid), &mr.url).on_hover_text(&mr.title);
+            let detail = merge_request_detail(mr);
+            ui.add(egui::Label::new(small(detail.clone(), tone(mr.pipeline.as_ref()))).truncate())
+                .on_hover_text(format!("{}\n{detail}", mr.title));
+        });
+    }
+    if let Some(pipeline) = &state.pipeline {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            link(ui, format!("#{}", pipeline.id), &pipeline.url);
+            ui.add(
+                egui::Label::new(small(
+                    format!("{} on {}", pipeline.label(), branch.branch),
+                    tone(Some(pipeline)),
+                ))
+                .truncate(),
+            );
+        });
     }
 }
 
@@ -3368,6 +3596,229 @@ mod tests {
         let output = shown(&mut overview);
         assert!(find(&output, "Unassigned").is_none() && find(&output, "New item").is_none());
         assert!(find(&output, "Task a").is_some() && find(&output, "Task u").is_some());
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn observed_merge_requests_set_the_stage_and_say_what_an_item_waits_for() {
+        use potty::items::{Branch, Item, Member, Session, Snapshot};
+        use potty::services::{
+            Approvals, BranchState, MergeRequest, Pipeline, TicketState, Update,
+        };
+        let pipeline = |status: &str| {
+            Some(Pipeline {
+                id: 48211,
+                status: status.into(),
+                url: "https://gitlab.example.com/group/app/-/pipelines/48211".into(),
+            })
+        };
+        let mr = |status: &str, given: u32, threads_resolved: bool| MergeRequest {
+            iid: 482,
+            title: "Add overview screen".into(),
+            state: "opened".into(),
+            draft: false,
+            url: "https://gitlab.example.com/group/app/-/merge_requests/482".into(),
+            conflicts: false,
+            threads_resolved,
+            pipeline: pipeline(status),
+            approvals: Some(Approvals {
+                given,
+                required: 2,
+                left: 2 - given,
+            }),
+        };
+        let state = |mrs: Vec<MergeRequest>| BranchState {
+            merge_requests: mrs,
+            ..Default::default()
+        };
+        // The pure rules first: what the item waits for, most urgent first.
+        let waits = |state: &BranchState| waiting_on(&[state]).map(|(label, _)| label);
+        assert_eq!(waits(&state(vec![])), None);
+        assert_eq!(
+            waits(&state(vec![mr("failed", 2, false)])),
+            Some("CI failed")
+        );
+        assert_eq!(
+            waits(&state(vec![mr("running", 2, false)])),
+            Some("Waiting on CI")
+        );
+        assert_eq!(
+            waits(&state(vec![mr("success", 2, false)])),
+            Some("Review comments")
+        );
+        assert_eq!(
+            waits(&state(vec![mr("success", 1, true)])),
+            Some("Waiting on reviewer")
+        );
+        assert_eq!(
+            waits(&state(vec![mr("success", 2, true)])),
+            Some("Ready to merge")
+        );
+        let mut conflicted = mr("success", 2, true);
+        conflicted.conflicts = true;
+        assert_eq!(waits(&state(vec![conflicted])), Some("Merge conflicts"));
+        let mut draft = mr("success", 0, true);
+        draft.draft = true;
+        assert_eq!(
+            waits(&state(vec![draft.clone()])),
+            None,
+            "a draft waits for nobody"
+        );
+        assert_eq!(
+            merge_request_detail(&draft),
+            "draft | pipeline passed | 0 of 2 approvals"
+        );
+        assert_eq!(
+            merge_request_detail(&mr("running", 1, false)),
+            "pipeline running | 1 of 2 approvals | open threads"
+        );
+        let mut merged = mr("success", 2, true);
+        merged.state = "merged".into();
+        assert_eq!(merge_request_detail(&merged), "merged");
+        let no_pipeline = BranchState {
+            pipeline: pipeline("failed"),
+            ..Default::default()
+        };
+        assert_eq!(
+            waits(&no_pipeline),
+            Some("CI failed"),
+            "a branch without a merge request"
+        );
+
+        // Then the card. The item's only session has answered and is idle.
+        let mut overview = Overview::live();
+        overview.open = true;
+        let mut record = live_session("a", 1);
+        record.state = potty::agent::State::ResponseReady;
+        overview.locations.insert(record.key(), 1);
+        overview.store.merge(record);
+        let branch = Branch {
+            repo: "gitlab.example.com/group/app".into(),
+            branch: "feature/PTT-128".into(),
+        };
+        let mut snapshot = Snapshot::default();
+        snapshot.items.insert(
+            "one".into(),
+            Item {
+                id: "one".into(),
+                name: "New dashboard".into(),
+                tickets: vec!["PTT-128".into()],
+                branches: vec![branch.clone()],
+                members: vec![Member {
+                    id: Session::of(&live_session("a", 1)),
+                    title: String::new(),
+                }],
+                created: 1,
+                updated: 1,
+                ..Item::default()
+            },
+        );
+        overview.set_items(Some(snapshot.clone()));
+        let ctx = egui::Context::default();
+        crate::apply_chrome_style(&ctx, 13.0);
+        let texts = |overview: &mut Overview| {
+            let mut output = None;
+            for _ in 0..2 {
+                output = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(900.0, 900.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        overview.show(ctx);
+                    },
+                ));
+            }
+            output
+                .unwrap()
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let has = |texts: &[String], text: &str| texts.iter().any(|t| t == text);
+        // The session's own row says "Response ready" too; the card adds a second one.
+        let ready = |texts: &[String]| texts.iter().filter(|t| *t == "Response ready").count();
+
+        let before = texts(&mut overview);
+        assert!(ready(&before) == 2 && has(&before, "In progress | 1 session"));
+        assert!(
+            !has(&before, "Refresh"),
+            "nothing to refresh until a service answered"
+        );
+
+        overview.observed(Update::Branch(
+            branch.clone(),
+            state(vec![mr("running", 1, true)]),
+        ));
+        overview.observed(Update::Ticket(
+            "PTT-128".into(),
+            TicketState {
+                summary: "New dashboard screen".into(),
+                status: "In Review".into(),
+                done: false,
+                url: "https://jira.example.com/browse/PTT-128".into(),
+                error: None,
+            },
+        ));
+        let after = texts(&mut overview);
+        for text in [
+            "Waiting on CI",
+            "In review | 1 session",
+            "!482",
+            "pipeline running | 1 of 2 approvals",
+            "PTT-128",
+            "In Review",
+            "Refresh",
+        ] {
+            assert!(has(&after, text), "Missing {text} in {after:?}");
+        }
+        assert_eq!(
+            ready(&after),
+            1,
+            "the card now says what it waits for instead"
+        );
+        // An agent at work, or one that needs the user, still comes first.
+        let key = live_session("a", 1).key();
+        overview.store.records.get_mut(&key).unwrap().state = potty::agent::State::Working;
+        assert!(has(&texts(&mut overview), "Agent working"));
+        overview.store.records.get_mut(&key).unwrap().state = potty::agent::State::ResponseReady;
+
+        // A failure to ask is shown on the card; a broken services file at the top.
+        overview.observed(Update::Branch(
+            branch.clone(),
+            BranchState {
+                error: Some("GitLab refused the token for gitlab.example.com (401)".into()),
+                ..Default::default()
+            },
+        ));
+        let failed = texts(&mut overview);
+        assert!(has(
+            &failed,
+            "GitLab refused the token for gitlab.example.com (401)"
+        ));
+        assert!(ready(&failed) == 2 && has(&failed, "In progress | 1 session"));
+        overview.observed(Update::Problem(Some("services.toml: bad".into())));
+        assert!(has(&texts(&mut overview), "Services: services.toml: bad"));
+        overview.observed(Update::Problem(None));
+        assert!(overview.context_error.is_none());
+        overview.context_error = Some("Work items: other".into());
+        overview.observed(Update::Problem(None));
+        assert!(
+            overview.context_error.is_some(),
+            "another error is not cleared"
+        );
+
+        // What was observed goes when its branch leaves every item.
+        snapshot.items.get_mut("one").unwrap().branches.clear();
+        overview.set_items(Some(snapshot));
+        assert!(overview.observed_branches.is_empty() && overview.observed_tickets.len() == 1);
     }
 
     #[test]

@@ -119,6 +119,8 @@ enum UserEvent {
     /// An attention note arrived from this instance's own helper/socket path.
     Notify(feed::Note),
     OverviewRecord(Box<potty::agent::Record>),
+    /// GitLab or JIRA state for a work item arrived from the background watcher.
+    Observed(Box<potty::services::Update>),
     /// A note forwarded by another live potty instance. Already fanned out; don't rebroadcast it.
     PeerNotify(feed::Note),
     /// Another instance's feed asked this process to activate one of its notes.
@@ -3100,6 +3102,8 @@ struct App {
     overview_remote: HashMap<String, ConnId>,
     contexts: Option<potty::contexts::Repository>,
     items: Option<potty::items::Repository>,
+    /// Polls GitLab and JIRA for the open work items. Dropping it ends its thread.
+    watcher: Option<potty::services::Watcher>,
     context_remote: HashMap<String, ConnId>,
     context_panes: HashMap<(String, String), PaneId>,
 
@@ -3305,6 +3309,7 @@ impl App {
             overview_remote: HashMap::new(),
             contexts: None,
             items: None,
+            watcher: None,
             context_remote: HashMap::new(),
             context_panes: HashMap::new(),
             dirty: std::collections::HashSet::new(),
@@ -5276,8 +5281,18 @@ impl App {
     fn configure_items(&mut self) {
         if !self.config.work_items {
             self.items = None;
+            self.watcher = None;
             self.overview.set_items(None);
             return;
+        }
+        if self.watcher.is_none() {
+            let proxy = self.proxy.clone();
+            self.watcher = Some(potty::services::Watcher::spawn(
+                self.config_path.with_file_name("services.toml"),
+                move |update| {
+                    let _ = proxy.send_event(UserEvent::Observed(Box::new(update)));
+                },
+            ));
         }
         if self.items.is_none() {
             match potty::items::Repository::open_default() {
@@ -5293,6 +5308,32 @@ impl App {
                 self.observe_item(&key);
             }
         }
+        self.sync_watch();
+    }
+
+    /// Tell the watcher which branches and tickets the open items have, and which of those
+    /// items have a session that is still listed.
+    fn sync_watch(&self) {
+        use potty::services::Target;
+        let (Some(watcher), Some(repo)) = (&self.watcher, &self.items) else {
+            return;
+        };
+        let live: Vec<potty::items::Session> = self
+            .overview
+            .store
+            .records
+            .values()
+            .filter(|r| r.visible() && r.state != potty::agent::State::Ended)
+            .map(potty::items::Session::of)
+            .collect();
+        let mut targets = Vec::new();
+        for item in repo.snapshot.items.values().filter(|item| !item.closed) {
+            let active = item.members.iter().any(|m| live.contains(&m.id));
+            let branches = item.branches.iter().cloned().map(Target::Branch);
+            let tickets = item.tickets.iter().cloned().map(Target::Ticket);
+            targets.extend(branches.chain(tickets).map(|target| (target, active)));
+        }
+        watcher.set_targets(targets);
     }
 
     /// Apply the automatic work-item rules to a session's merged record.
@@ -5306,6 +5347,8 @@ impl App {
             Ok(false) => {}
             Err(err) => self.overview.context_error = Some(format!("Work items: {err}")),
         }
+        // Even with the items unchanged, a session starting or ending changes what is live.
+        self.sync_watch();
     }
 
     fn configure_contexts(&mut self) {
@@ -6323,6 +6366,12 @@ impl App {
                             }
                         }
                     }
+                    self.sync_watch();
+                }
+                overview::OverviewAction::RefreshObserved => {
+                    if let Some(watcher) = &self.watcher {
+                        watcher.refresh();
+                    }
                 }
                 overview::OverviewAction::Item(edit) => {
                     if let Some(repo) = &mut self.items {
@@ -6333,6 +6382,7 @@ impl App {
                         }
                         self.overview.set_items(Some(repo.snapshot.clone()));
                     }
+                    self.sync_watch();
                 }
                 overview::OverviewAction::RefreshContexts => {
                     if let Some(repo) = &mut self.contexts {
@@ -6895,6 +6945,10 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 self.observe_item(&key);
+                self.request_redraw();
+            }
+            UserEvent::Observed(update) => {
+                self.overview.observed(*update);
                 self.request_redraw();
             }
             UserEvent::PeerNotify(note) => self.on_peer_note(note),

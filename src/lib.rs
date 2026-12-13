@@ -10,6 +10,7 @@ pub mod notify;
 pub mod osc133;
 pub mod proto;
 pub mod remote;
+pub mod services;
 pub mod settings;
 pub mod share;
 pub mod snapshot;
