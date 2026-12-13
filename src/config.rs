@@ -18,6 +18,8 @@ use crate::gridr::{BASE16, Palette, default_ansi};
 pub struct Config {
     /// Saved/Recent overview views and local context persistence; live overview stays available.
     pub saved_contexts: bool,
+    /// Work items: the Items overview view and its local store; sessions stay listed without it.
+    pub work_items: bool,
     /// None → generic monospace; otherwise a specific family name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_family: Option<String>,
@@ -227,6 +229,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             saved_contexts: true,
+            work_items: true,
             font_family: None,
             shell: None,
             font_size: 15.0,
@@ -295,11 +298,13 @@ impl Config {
         match std::fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text).unwrap_or_else(|_| Self {
                 saved_contexts: false,
+                work_items: false,
                 ..Self::default()
             }),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(_) => Self {
                 saved_contexts: false,
+                work_items: false,
                 ..Self::default()
             },
         }
@@ -409,6 +414,23 @@ mod tests {
             !toml::from_str::<Config>(&toml::to_string(&cfg).unwrap())
                 .unwrap()
                 .saved_contexts
+        );
+    }
+
+    #[test]
+    fn work_items_are_default_on_and_round_trip_when_disabled() {
+        assert!(Config::default().work_items);
+        assert!(
+            toml::from_str::<Config>("font_size = 14")
+                .unwrap()
+                .work_items
+        );
+        let cfg: Config = toml::from_str("work_items = false").unwrap();
+        assert!(!cfg.work_items && cfg.saved_contexts);
+        assert!(
+            !toml::from_str::<Config>(&toml::to_string(&cfg).unwrap())
+                .unwrap()
+                .work_items
         );
     }
 

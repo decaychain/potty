@@ -206,11 +206,13 @@ mislabel a session; no such case is handled specially.
 
 ### Git branch
 
-Each hook also reports the checked-out branch for the session's working directory and the main
-worktree of its repository, read from Git's own files without running `git`. The branch leads
-the working directory in a row's location line. Linked worktrees report the repository they
-belong to, so sessions in different worktrees of one repository can be related later. A
-detached HEAD reports no branch. The value is refreshed on every hook event.
+Each hook also reports the checked-out branch for the session's working directory, the main
+worktree of its repository, and the repository's `origin` as `host/path`, all read from Git's
+own files without running `git`. The scheme, user name, password or token, port and `.git`
+suffix of the URL are dropped before it leaves the helper. The branch leads the working
+directory in a row's location line. Linked worktrees report the repository they belong to. A
+detached HEAD reports no branch. The values are refreshed on every hook event and are what
+[work items](work-items.md) group sessions by.
 
 Claude's [Stop hook](https://code.claude.com/docs/en/hooks#stop-input) can supply a
 `background_tasks` snapshot. Potty shows a count of reported running/pending tasks, with a monitor
@@ -353,8 +355,8 @@ Routine tool-state changes do not rewrite the file; new prompts, responses, and 
 ### Privacy and experiment boundaries
 
 Installing the hooks opts into collecting up to 1600 characters from submitted prompts and
-final responses, along with session IDs, host, working directory, repository path, Git branch,
-the helper's ancestor process IDs, and agent-written reports.
+final responses, along with session IDs, host, working directory, repository path and origin,
+Git branch, the helper's ancestor process IDs, and agent-written reports.
 These can contain sensitive project information. Live overview records travel through the existing
 private socket/SSH path. Context history now stores these excerpts and reports on the owning host's
 disk, together with user annotations, until forgotten or evicted as described above. The optional relay also

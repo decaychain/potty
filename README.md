@@ -79,6 +79,10 @@ Or [build from source](#build--run).
   waiting on you, gathered out-of-band over a socket rather than scraped from the screen, so a
   session in a **background pane** still surfaces. Click an entry to jump to its pane. See
   [Attention feed](#attention-feed) and [the design doc](docs/attention-feed.md).
+- **Session overview and work items** *(experimental)* — a side panel listing agent sessions
+  with a briefing each agent maintains, sub-agents nested under the session that started them,
+  and sessions grouped into work items by repository and branch. See
+  [session overview](docs/session-overview.md) and [work items](docs/work-items.md).
 - **Pane sharing** *(experimental)* — lend a live pane (say, an SSH session behind jump hosts
   and a second factor) to an agent in another pane: right-click → *Share with agent*, paste the
   copied ID into Claude Code or Codex. The agent reads, types, and waits for output through an

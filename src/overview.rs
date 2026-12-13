@@ -11,6 +11,7 @@ const SUBAGENT_INDENT: f32 = 14.0;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum View {
+    Items,
     #[default]
     Current,
     Saved,
@@ -266,6 +267,12 @@ pub struct Overview {
     temporary_dock: std::collections::HashSet<String>,
     pending_docks: std::collections::HashMap<(String, String), PendingDock>,
     reveal_item: Option<String>,
+    /// Work items as last stored; `None` while the feature is off.
+    items: Option<potty::items::Snapshot>,
+    collapsed_items: std::collections::HashSet<String>,
+    /// The item being renamed and its draft name.
+    item_editor: Option<(String, String)>,
+    item_editor_visible: bool,
 }
 
 pub enum OverviewAction {
@@ -274,6 +281,8 @@ pub enum OverviewAction {
     EditContext(potty::contexts::Message),
     OpenContext { owner: String, id: String },
     RefreshContexts,
+    Item(potty::items::Edit),
+    RefreshItems,
 }
 
 impl Overview {
@@ -299,12 +308,40 @@ impl Overview {
         if self.open && self.contexts_enabled {
             self.actions.push(OverviewAction::RefreshContexts);
         }
+        if self.open && self.items.is_some() {
+            self.actions.push(OverviewAction::RefreshItems);
+        }
+    }
+
+    /// Show the stored work items, or turn the feature off with `None`. The panel opens on
+    /// them from the moment they first become available.
+    pub fn set_items(&mut self, items: Option<potty::items::Snapshot>) {
+        if items.is_some() && self.items.is_none() && self.view == View::Current {
+            self.view = View::Items;
+        }
+        if items.is_none() {
+            if self.view == View::Items {
+                self.view = View::Current;
+            }
+            self.item_editor = None;
+            self.collapsed_items.clear();
+            self.actions
+                .retain(|a| !matches!(a, OverviewAction::Item(_) | OverviewAction::RefreshItems));
+        }
+        self.items = items;
+    }
+
+    /// The views that list live sessions, as opposed to saved history.
+    fn live_view(&self) -> bool {
+        matches!(self.view, View::Items | View::Current)
     }
 
     pub fn set_contexts_enabled(&mut self, enabled: bool) {
         self.contexts_enabled = enabled;
         if !enabled {
-            self.view = View::Current;
+            if !self.live_view() {
+                self.view = View::Current;
+            }
             self.search.clear();
             self.search_focused = false;
             self.editor = None;
@@ -316,13 +353,19 @@ impl Overview {
             self.writable_owners.clear();
             self.pending_docks.clear();
             self.reveal_item = None;
-            self.actions
-                .retain(|a| matches!(a, OverviewAction::Open(_) | OverviewAction::Dismiss(_)));
+            self.actions.retain(|a| {
+                !matches!(
+                    a,
+                    OverviewAction::EditContext(_)
+                        | OverviewAction::OpenContext { .. }
+                        | OverviewAction::RefreshContexts
+                )
+            });
         }
     }
 
     pub fn text_input_active(&self) -> bool {
-        self.open && (self.editor_visible || self.search_focused)
+        self.open && (self.editor_visible || self.search_focused || self.item_editor_visible)
     }
 
     pub fn receive_snapshot(&mut self, snapshot: potty::contexts::Snapshot) {
@@ -419,6 +462,7 @@ impl Overview {
         self.covers_terminal = false;
         self.pointer_over = false;
         self.editor_visible = false;
+        self.item_editor_visible = false;
         self.panel_rect = None;
         if self.open && !self.was_open {
             self.reveal_focus = true;
@@ -558,22 +602,34 @@ impl Overview {
                                 .small()
                                 .color(chrome_magenta()),
                         );
-                    } else if self.contexts_enabled {
+                    } else if self.contexts_enabled || self.items.is_some() {
                         ui.add_space(12.0);
                         for (view, label) in [
+                            (View::Items, "Items"),
                             (View::Current, "Current"),
                             (View::Saved, "Saved"),
                             (View::Recent, "Recent"),
                         ] {
-                            if ui
-                                .selectable_value(
-                                    &mut self.view,
-                                    view,
-                                    egui::RichText::new(label).small(),
-                                )
-                                .clicked()
+                            let offered = match view {
+                                View::Items => self.items.is_some(),
+                                View::Current => true,
+                                View::Saved | View::Recent => self.contexts_enabled,
+                            };
+                            if offered
+                                && ui
+                                    .selectable_value(
+                                        &mut self.view,
+                                        view,
+                                        egui::RichText::new(label).small(),
+                                    )
+                                    .clicked()
                             {
-                                self.actions.push(OverviewAction::RefreshContexts);
+                                if self.contexts_enabled {
+                                    self.actions.push(OverviewAction::RefreshContexts);
+                                }
+                                if self.items.is_some() {
+                                    self.actions.push(OverviewAction::RefreshItems);
+                                }
                             }
                         }
                     }
@@ -610,7 +666,7 @@ impl Overview {
         });
         ui.add_space(6.0);
         if !self.demo {
-            if self.view != View::Current {
+            if !self.live_view() {
                 self.search_focused = ui
                     .add(
                         egui::TextEdit::singleline(&mut self.search)
@@ -637,7 +693,7 @@ impl Overview {
         {
             self.context_failed("Connection lost before the save was confirmed".into());
         }
-        if self.view == View::Current {
+        if self.live_view() {
             ui.horizontal_wrapped(|ui| {
                 for (filter, label) in [
                     (Filter::All, "All"),
@@ -686,7 +742,9 @@ impl Overview {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if !self.demo {
-                    if self.view == View::Current {
+                    if self.view == View::Items {
+                        self.item_rows(ui);
+                    } else if self.view == View::Current {
                         self.live_rows(ui);
                     } else {
                         self.saved_rows(ui);
@@ -863,6 +921,8 @@ impl Overview {
             } else {
                 self.view = if key.starts_with("context:") {
                     View::Recent
+                } else if self.view == View::Items {
+                    View::Items
                 } else {
                     View::Current
                 };
@@ -1189,7 +1249,7 @@ impl Overview {
                     && !self
                         .pending_docks
                         .contains_key(&(owner.clone(), id.clone()));
-                if self.view != View::Current
+                if !self.live_view()
                     && !self.locations.contains_key(key)
                     && ui
                         .add_enabled(writable, egui::Button::new("Open shell").small())
@@ -1233,7 +1293,7 @@ impl Overview {
                     self.editor_visible = true;
                     self.context_error = None;
                 }
-                if self.view != View::Current
+                if !self.live_view()
                     && ui
                         .add_enabled(writable, egui::Button::new("Forget...").small())
                         .clicked()
@@ -1241,10 +1301,11 @@ impl Overview {
                     self.forget = Some((owner.clone(), id.clone()));
                 }
             }
-            if self.view == View::Current {
+            if self.live_view() {
+                self.item_menu(ui, key);
                 self.dock_button(ui, key, true);
             }
-            if self.demo || self.view == View::Current {
+            if self.demo || self.live_view() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Dismiss").clicked() {
                         if self.demo {
@@ -1436,168 +1497,567 @@ impl Overview {
     }
 
     fn live_rows(&mut self, ui: &mut egui::Ui) {
-        use potty::agent::State;
         let records = self.sorted_records();
-        let reveal = self
-            .reveal_focus
-            .then(|| {
-                records.iter().find_map(|r| {
-                    let key = r.key();
-                    self.locations
-                        .get(&key)
-                        .copied()
-                        .filter(|pane| Some(*pane) == self.focused_pane)
-                        .map(|_| key)
-                })
-            })
-            .flatten();
+        let reveal = self.reveal_target(&records);
         if records.is_empty() {
             ui.add_space(20.0);
             ui.label(egui::RichText::new("No sessions").color(chrome_muted()));
         }
         for r in &records {
-            let key = r.key();
-            let depth = self.depth(r, &records);
-            let custom_title = self
-                .context_refs
-                .get(&key)
-                .and_then(|(owner, id)| self.snapshots.get(owner)?.contexts.get(id))
-                .map(|c| c.annotation.name.clone())
-                .filter(|s| !s.is_empty());
-            let has_briefing = r.briefing.is_some();
-            let prompt_only =
-                !has_briefing && (r.response_at <= r.prompt_at || r.response.is_empty());
-            let source = if has_briefing {
-                if r.prompt_at > r.briefing_at {
-                    "Agent briefing (older than prompt)"
-                } else {
-                    "Agent briefing"
-                }
-            } else {
-                if r.response_at > r.prompt_at && !r.response.is_empty() {
-                    "Latest response (no briefing)"
-                } else {
-                    "Latest prompt (no briefing)"
-                }
-            };
-            let ts = if has_briefing {
-                r.briefing_at
-            } else if r.response_at > r.prompt_at && !r.response.is_empty() {
-                r.response_at
-            } else if !r.prompt.is_empty() {
-                r.prompt_at
-            } else {
-                r.state_at
-            };
-            let age = format!(
-                "{}m ago",
-                potty::agent::now().saturating_sub(ts) / 60_000_000_000
-            );
-            let fallback_title = if r.prompt.is_empty() {
-                "Agent session".to_owned()
-            } else {
-                potty::agent::excerpt(
-                    r.prompt.trim().lines().next().unwrap_or("Agent session"),
-                    120,
-                )
-            };
-            let summary = r
-                .briefing
-                .as_ref()
-                .map(|b| b.summary.as_str())
-                .unwrap_or_else(|| {
-                    if r.response_at > r.prompt_at && !r.response.is_empty() {
-                        &r.response
-                    } else {
-                        &r.prompt
-                    }
-                });
-            let next = if r.state == State::NeedsYou {
-                "Approval requested in the agent"
-            } else {
-                r.briefing
-                    .as_ref()
-                    .map(|b| b.next.as_str())
-                    .unwrap_or(match r.state {
-                        State::NeedsYou => "Approval requested",
-                        State::ResponseReady => "Review the response",
-                        State::Ended => "Session ended",
-                        _ => "No next step reported",
-                    })
-            };
-            let milestones: Vec<&str> = r
-                .briefing
-                .as_ref()
-                .map(|b| b.milestones.iter().map(String::as_str).collect())
-                .unwrap_or_default();
-            let place = if r.branch.is_empty() {
-                r.cwd.clone()
-            } else {
-                format!("{} | {}", r.branch, r.cwd)
-            };
-            let subagents = self
-                .store
-                .children(&key)
-                .filter(|c| c.visible() && c.state != State::Ended)
-                .fold((0, 0), |(all, busy), c| {
-                    let busy =
-                        busy + usize::from(matches!(c.state, State::Working | State::NeedsYou));
-                    (all + 1, busy)
-                });
-            let row = SampleSession {
-                id: &key,
-                title: custom_title.as_deref().unwrap_or_else(|| {
-                    r.briefing
-                        .as_ref()
-                        .map(|b| b.title.as_str())
-                        .unwrap_or(&fallback_title)
-                }),
-                tool: match (r.tool, r.parent.is_some()) {
-                    (potty::notify::Tool::Codex, false) => "Codex",
-                    (potty::notify::Tool::Claude, false) => "Claude",
-                    (_, false) => "Agent",
-                    (potty::notify::Tool::Codex, true) => "Sub-agent | Codex",
-                    (potty::notify::Tool::Claude, true) => "Sub-agent | Claude",
-                    (_, true) => "Sub-agent",
-                },
-                host: &r.host,
-                cwd: &place,
-                state: WorkState::from_live(r.state),
-                availability: (r.state != State::Ended && !self.locations.contains_key(&key))
-                    .then_some("Pane unavailable"),
-                summary,
-                newer_prompt: (has_briefing && r.prompt_at > r.briefing_at).then_some(&r.prompt),
-                next,
-                age: &age,
-                milestones: &milestones,
-            };
-            let background = r
-                .background
-                .as_ref()
-                .filter(|b| b.tasks > 0 && r.state != State::Ended)
-                .map(|b| (b, r.background_at));
-            let response = ui.push_id(&key, |ui| {
-                let mut draw = |ui: &mut egui::Ui| {
-                    self.row(ui, &row, source, prompt_only, background, subagents)
-                };
-                if depth == 0 {
-                    return draw(ui);
-                }
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.add_space(SUBAGENT_INDENT * depth as f32);
-                    ui.vertical(draw).inner
-                })
-                .inner
-            });
-            if reveal.as_deref() == Some(&key) || self.reveal_item.as_deref() == Some(&key) {
-                response.inner.scroll_to_me(None);
-                self.reveal_focus = false;
-                self.reveal_item = None;
-            }
+            self.live_row(ui, r, &records, reveal.as_deref());
         }
         // Do not keep pulling the scroll position toward a filtered-out or missing session.
         self.reveal_focus = false;
+    }
+
+    /// The first listed session in the focused pane, when the panel should scroll to it.
+    fn reveal_target(&self, records: &[potty::agent::Record]) -> Option<String> {
+        if !self.reveal_focus {
+            return None;
+        }
+        records.iter().find_map(|r| {
+            let key = r.key();
+            self.locations
+                .get(&key)
+                .copied()
+                .filter(|pane| Some(*pane) == self.focused_pane)
+                .map(|_| key)
+        })
+    }
+
+    fn live_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        r: &potty::agent::Record,
+        records: &[potty::agent::Record],
+        reveal: Option<&str>,
+    ) {
+        use potty::agent::State;
+        let key = r.key();
+        let depth = self.depth(r, records);
+        let custom_title = self
+            .context_refs
+            .get(&key)
+            .and_then(|(owner, id)| self.snapshots.get(owner)?.contexts.get(id))
+            .map(|c| c.annotation.name.clone())
+            .filter(|s| !s.is_empty());
+        let has_briefing = r.briefing.is_some();
+        let prompt_only = !has_briefing && (r.response_at <= r.prompt_at || r.response.is_empty());
+        let source = if has_briefing {
+            if r.prompt_at > r.briefing_at {
+                "Agent briefing (older than prompt)"
+            } else {
+                "Agent briefing"
+            }
+        } else {
+            if r.response_at > r.prompt_at && !r.response.is_empty() {
+                "Latest response (no briefing)"
+            } else {
+                "Latest prompt (no briefing)"
+            }
+        };
+        let ts = if has_briefing {
+            r.briefing_at
+        } else if r.response_at > r.prompt_at && !r.response.is_empty() {
+            r.response_at
+        } else if !r.prompt.is_empty() {
+            r.prompt_at
+        } else {
+            r.state_at
+        };
+        let age = format!(
+            "{}m ago",
+            potty::agent::now().saturating_sub(ts) / 60_000_000_000
+        );
+        let fallback_title = if r.prompt.is_empty() {
+            "Agent session".to_owned()
+        } else {
+            potty::agent::excerpt(
+                r.prompt.trim().lines().next().unwrap_or("Agent session"),
+                120,
+            )
+        };
+        let summary = r
+            .briefing
+            .as_ref()
+            .map(|b| b.summary.as_str())
+            .unwrap_or_else(|| {
+                if r.response_at > r.prompt_at && !r.response.is_empty() {
+                    &r.response
+                } else {
+                    &r.prompt
+                }
+            });
+        let next = if r.state == State::NeedsYou {
+            "Approval requested in the agent"
+        } else {
+            r.briefing
+                .as_ref()
+                .map(|b| b.next.as_str())
+                .unwrap_or(match r.state {
+                    State::NeedsYou => "Approval requested",
+                    State::ResponseReady => "Review the response",
+                    State::Ended => "Session ended",
+                    _ => "No next step reported",
+                })
+        };
+        let milestones: Vec<&str> = r
+            .briefing
+            .as_ref()
+            .map(|b| b.milestones.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let place = if r.branch.is_empty() {
+            r.cwd.clone()
+        } else {
+            format!("{} | {}", r.branch, r.cwd)
+        };
+        let subagents = self
+            .store
+            .children(&key)
+            .filter(|c| c.visible() && c.state != State::Ended)
+            .fold((0, 0), |(all, busy), c| {
+                let busy = busy + usize::from(matches!(c.state, State::Working | State::NeedsYou));
+                (all + 1, busy)
+            });
+        let row = SampleSession {
+            id: &key,
+            title: custom_title.as_deref().unwrap_or_else(|| {
+                r.briefing
+                    .as_ref()
+                    .map(|b| b.title.as_str())
+                    .unwrap_or(&fallback_title)
+            }),
+            tool: match (r.tool, r.parent.is_some()) {
+                (potty::notify::Tool::Codex, false) => "Codex",
+                (potty::notify::Tool::Claude, false) => "Claude",
+                (_, false) => "Agent",
+                (potty::notify::Tool::Codex, true) => "Sub-agent | Codex",
+                (potty::notify::Tool::Claude, true) => "Sub-agent | Claude",
+                (_, true) => "Sub-agent",
+            },
+            host: &r.host,
+            cwd: &place,
+            state: WorkState::from_live(r.state),
+            availability: (r.state != State::Ended && !self.locations.contains_key(&key))
+                .then_some("Pane unavailable"),
+            summary,
+            newer_prompt: (has_briefing && r.prompt_at > r.briefing_at).then_some(&r.prompt),
+            next,
+            age: &age,
+            milestones: &milestones,
+        };
+        let background = r
+            .background
+            .as_ref()
+            .filter(|b| b.tasks > 0 && r.state != State::Ended)
+            .map(|b| (b, r.background_at));
+        let response = ui.push_id(&key, |ui| {
+            let mut draw =
+                |ui: &mut egui::Ui| self.row(ui, &row, source, prompt_only, background, subagents);
+            if depth == 0 {
+                return draw(ui);
+            }
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(SUBAGENT_INDENT * depth as f32);
+                ui.vertical(draw).inner
+            })
+            .inner
+        });
+        if reveal == Some(key.as_str()) || self.reveal_item.as_deref() == Some(&key) {
+            response.inner.scroll_to_me(None);
+            self.reveal_focus = false;
+            self.reveal_item = None;
+        }
+    }
+
+    /// The work item a session belongs to: its own, or that of the session that started it.
+    fn item_of(&self, record: &potty::agent::Record) -> Option<&potty::items::Item> {
+        let mut record = record;
+        for _ in 0..8 {
+            match record
+                .parent_key()
+                .and_then(|key| self.store.records.get(&key))
+            {
+                Some(parent) => record = parent,
+                None => break,
+            }
+        }
+        if record.parent.is_some() {
+            return None;
+        }
+        self.items
+            .as_ref()?
+            .item_of(&potty::items::Session::of(record))
+    }
+
+    /// Live sessions grouped under their work items, then the ones that have none.
+    fn item_rows(&mut self, ui: &mut egui::Ui) {
+        let Some(snapshot) = self.items.clone() else {
+            return;
+        };
+        let records = self.sorted_records();
+        let reveal = self.reveal_target(&records);
+        let mut groups: std::collections::HashMap<&str, Vec<usize>> = Default::default();
+        let mut unassigned = Vec::new();
+        for (index, record) in records.iter().enumerate() {
+            match self.item_of(record).and_then(|i| snapshot.items.get(&i.id)) {
+                Some(item) => groups.entry(item.id.as_str()).or_default().push(index),
+                None => unassigned.push(index),
+            }
+        }
+        // The pane that just took focus must not stay hidden inside a collapsed item.
+        if let Some(index) = reveal
+            .as_ref()
+            .and_then(|key| records.iter().position(|r| &r.key() == key))
+            && let Some((id, _)) = groups.iter().find(|(_, rows)| rows.contains(&index))
+        {
+            self.collapsed_items.remove(*id);
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .small_button("New item")
+                .on_hover_text("Create an empty work item to assign sessions to")
+                .clicked()
+            {
+                self.actions
+                    .push(OverviewAction::Item(potty::items::Edit::Create {
+                        name: "New work item".into(),
+                    }));
+            }
+        });
+        // Items with live sessions keep the session order; the rest follow, newest first. A
+        // closed item stays listed for as long as one of its sessions is.
+        let mut order: Vec<&potty::items::Item> = snapshot
+            .items
+            .values()
+            .filter(|item| {
+                groups.contains_key(item.id.as_str())
+                    || (!item.closed && self.filter == Filter::All)
+            })
+            .collect();
+        order.sort_by_key(|item| match groups.get(item.id.as_str()) {
+            Some(rows) => (0, rows[0] as u64),
+            None => (1, u64::MAX - item.updated),
+        });
+        if order.is_empty() && unassigned.is_empty() {
+            ui.add_space(20.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "No work items. A session on a feature branch starts one, or use New item.",
+                    )
+                    .color(chrome_muted()),
+                )
+                .wrap(),
+            );
+        }
+        for item in order {
+            let live: Vec<&potty::agent::Record> = groups
+                .get(item.id.as_str())
+                .into_iter()
+                .flatten()
+                .map(|index| &records[*index])
+                .collect();
+            let open = ui
+                .push_id(("item", &item.id), |ui| self.item_header(ui, item, &live))
+                .inner;
+            if open {
+                for record in live {
+                    self.live_row(ui, record, &records, reveal.as_deref());
+                }
+            }
+            ui.add_space(6.0);
+        }
+        if !unassigned.is_empty() {
+            ui.label(
+                egui::RichText::new("Unassigned")
+                    .small()
+                    .strong()
+                    .color(chrome_muted()),
+            )
+            .on_hover_text("Sessions in no work item. Expand one and use Item to assign it.");
+            ui.separator();
+            for index in unassigned {
+                self.live_row(ui, &records[index], &records, reveal.as_deref());
+            }
+        }
+        self.reveal_focus = false;
+    }
+
+    /// One work item's card. Returns whether its sessions should be listed below it.
+    fn item_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: &potty::items::Item,
+        live: &[&potty::agent::Record],
+    ) -> bool {
+        use potty::agent::State;
+        use potty::items::{Edit, Stage};
+        let collapsed = self.collapsed_items.contains(&item.id);
+        let has = |state: State| live.iter().any(|r| r.state == state);
+        // Who has to act next, as far as the sessions (sub-agents included) can tell.
+        let (ball, ball_color) = if has(State::NeedsYou) {
+            ("Needs you", chrome_warn())
+        } else if has(State::Working) {
+            ("Agent working", chrome_accent())
+        } else if has(State::ResponseReady) {
+            ("Response ready", WorkState::ResponseReady.color())
+        } else if live.is_empty() {
+            ("No live session", chrome_muted())
+        } else {
+            ("Idle", chrome_muted())
+        };
+        let stage = item.stage();
+        let sessions = live.iter().filter(|r| r.parent.is_none()).count();
+        let mut editor = self
+            .item_editor
+            .take_if(|(id, _)| id == &item.id && !collapsed);
+        let mut edit = None;
+        let mut stop_editing = false;
+        let fill = ui.painter().add(egui::Shape::Noop);
+        let builder = egui::UiBuilder::new().sense(egui::Sense::click());
+        let card = ui.scope_builder(builder, |ui| {
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(8, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.spacing_mut().interact_size.y = ui.text_style_height(&egui::TextStyle::Body);
+                    ui.horizontal(|ui| {
+                        let ball_width = ui.fonts_mut(|fonts| {
+                            fonts
+                                .layout_no_wrap(
+                                    ball.to_owned(),
+                                    egui::TextStyle::Small.resolve(ui.style()),
+                                    ball_color,
+                                )
+                                .size()
+                                .x
+                        });
+                        let title_width = (ui.available_width() - ball_width - 30.0).max(30.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(title_width, ui.text_style_height(&egui::TextStyle::Body)),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(item.title()).strong())
+                                        .truncate(),
+                                )
+                            },
+                        )
+                        .inner
+                        .on_hover_text(item.title());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(if collapsed { ">" } else { "v" });
+                            ui.label(egui::RichText::new(ball).small().color(ball_color));
+                        });
+                    });
+                    if !item.tickets.is_empty() || !item.branches.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            for ticket in &item.tickets {
+                                ui.label(
+                                    egui::RichText::new(ticket)
+                                        .small()
+                                        .color(crate::chrome_blue()),
+                                );
+                            }
+                            for branch in &item.branches {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&branch.branch)
+                                            .small()
+                                            .color(chrome_magenta()),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(format!("{} in {}", branch.branch, branch.repo));
+                            }
+                        });
+                    }
+                    // The stage rail: steps passed, the current one, steps still ahead.
+                    let (rail, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 4.0),
+                        egui::Sense::hover(),
+                    );
+                    let gap = 3.0;
+                    let step = (rail.width() - gap * 4.0) / 5.0;
+                    for (index, at) in Stage::ALL.into_iter().enumerate() {
+                        let left = rail.left() + index as f32 * (step + gap);
+                        let segment = egui::Rect::from_min_size(
+                            egui::pos2(left, rail.top()),
+                            egui::vec2(step, rail.height()),
+                        );
+                        let color = match at.cmp(&stage) {
+                            std::cmp::Ordering::Less => WorkState::Finished.color(),
+                            std::cmp::Ordering::Equal => chrome_accent(),
+                            std::cmp::Ordering::Greater => chrome_hover(),
+                        };
+                        ui.painter().rect_filled(segment, 2, color);
+                    }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} | {}",
+                            stage.label(),
+                            match sessions {
+                                0 => "no live session".to_owned(),
+                                1 => "1 session".to_owned(),
+                                n => format!("{n} sessions"),
+                            }
+                        ))
+                        .small()
+                        .color(chrome_muted()),
+                    );
+                    if collapsed {
+                        return;
+                    }
+                    if let Some((_, name)) = &mut editor {
+                        self.item_editor_visible = true;
+                        let field = ui.add(
+                            egui::TextEdit::singleline(name)
+                                .hint_text("Name")
+                                .char_limit(120)
+                                .desired_width(f32::INFINITY),
+                        );
+                        let enter =
+                            field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        if !field.has_focus() && !field.lost_focus() {
+                            field.request_focus();
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Save").clicked() || enter {
+                                edit = Some(Edit::Rename {
+                                    id: item.id.clone(),
+                                    name: name.clone(),
+                                });
+                                stop_editing = true;
+                            }
+                            if ui.small_button("Cancel").clicked() || escape {
+                                stop_editing = true;
+                            }
+                        });
+                        return;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().button_padding.x = 4.0;
+                        if ui.small_button("Rename").clicked() {
+                            editor = Some((item.id.clone(), item.name.clone()));
+                        }
+                        ui.menu_button(egui::RichText::new("Stage").small(), |ui| {
+                            let choices = [(None, "Automatic")]
+                                .into_iter()
+                                .chain(Stage::ALL.map(|s| (Some(s), s.label())));
+                            for (choice, label) in choices {
+                                let current = if item.closed {
+                                    Some(Stage::Done)
+                                } else {
+                                    item.stage
+                                };
+                                if ui.radio(current == choice, label).clicked() {
+                                    edit = Some(Edit::Stage {
+                                        id: item.id.clone(),
+                                        stage: choice,
+                                    });
+                                    ui.close();
+                                }
+                            }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if item.closed { "Reopen" } else { "Close item" };
+                            if ui.small_button(label).clicked() {
+                                edit = Some(Edit::Close {
+                                    id: item.id.clone(),
+                                    closed: !item.closed,
+                                });
+                            }
+                        });
+                    });
+                });
+        });
+        if card.response.clicked() {
+            if collapsed {
+                self.collapsed_items.remove(&item.id);
+            } else {
+                self.collapsed_items.insert(item.id.clone());
+            }
+        }
+        ui.painter().set(
+            fill,
+            egui::Shape::rect_filled(card.response.rect, 4, crate::chrome_surface()),
+        );
+        if let Some(editor) = editor.filter(|_| !stop_editing) {
+            self.item_editor = Some(editor);
+        }
+        if let Some(edit) = edit {
+            self.actions.push(OverviewAction::Item(edit));
+        }
+        !collapsed
+    }
+
+    /// The control on a session's row that moves it between work items.
+    fn item_menu(&mut self, ui: &mut egui::Ui, key: &str) {
+        use potty::items::{Edit, Session};
+        let (Some(snapshot), Some(record)) = (&self.items, self.store.records.get(key)) else {
+            return;
+        };
+        // A sub-agent goes wherever the session that started it goes.
+        if record.parent.is_some() {
+            return;
+        }
+        let session = Session::of(record);
+        let title = record
+            .briefing
+            .as_ref()
+            .map(|b| potty::agent::excerpt(&b.title, 30))
+            .unwrap_or_default();
+        let current = snapshot.item_of(&session).map(|item| item.id.clone());
+        let mut choices: Vec<_> = snapshot
+            .items
+            .values()
+            .filter(|item| !item.closed || current.as_ref() == Some(&item.id))
+            .map(|item| (item.updated, item.id.clone(), item.title().to_owned()))
+            .collect();
+        choices.sort_by_key(|(updated, ..)| std::cmp::Reverse(*updated));
+        choices.truncate(24);
+        let mut edit = None;
+        ui.menu_button(egui::RichText::new("Item").small(), |ui| {
+            for (_, id, name) in &choices {
+                let name = potty::agent::excerpt(name, 48);
+                if ui.radio(current.as_ref() == Some(id), name).clicked() {
+                    edit = Some(Edit::Assign {
+                        session: session.clone(),
+                        title: title.clone(),
+                        item: Some(id.clone()),
+                    });
+                    ui.close();
+                }
+            }
+            if !choices.is_empty() {
+                ui.separator();
+            }
+            if ui.button("New item for this session").clicked() {
+                edit = Some(Edit::Assign {
+                    session: session.clone(),
+                    title: title.clone(),
+                    item: None,
+                });
+                ui.close();
+            }
+            if current.is_some() && ui.button("No item").clicked() {
+                edit = Some(Edit::Detach {
+                    session: session.clone(),
+                });
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text("Move this session to another work item");
+        if let Some(edit) = edit {
+            self.actions.push(OverviewAction::Item(edit));
+        }
     }
 
     fn matches_live(&self, record: &potty::agent::Record, filter: Filter) -> bool {
@@ -2704,6 +3164,210 @@ mod tests {
             .temporary_dock
             .insert(live_session("m-root", 1).key());
         assert_eq!(order(&overview), ["a-child", "b-other"]);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn work_items_group_their_sessions_and_report_who_has_the_ball() {
+        use potty::agent::{Parent, State};
+        use potty::items::{Branch, Edit, Item, Member, Session, Snapshot};
+        let mut overview = Overview::live();
+        overview.open = true;
+        // a: in the item; c: a's sub-agent; u: in no item. All in resolvable panes.
+        for (session, pane, parent) in [("a", 1, None), ("c", 1, Some("a")), ("u", 2, None)] {
+            let mut record = live_session(session, pane);
+            if let Some(parent) = parent {
+                record.parent = Some(Parent {
+                    tool: potty::notify::Tool::Claude,
+                    session: parent.into(),
+                });
+                record.parent_at = 1;
+            }
+            overview.locations.insert(record.key(), pane);
+            overview.store.merge(record);
+        }
+        let item = |id: &str, name: &str, sessions: &[&str]| Item {
+            id: id.into(),
+            name: name.into(),
+            tickets: vec!["PTT-128".into()],
+            branches: vec![Branch {
+                repo: "gitlab.example.com/group/app".into(),
+                branch: format!("feature/{id}"),
+            }],
+            members: sessions
+                .iter()
+                .map(|s| Member {
+                    id: Session::of(&live_session(s, 1)),
+                    title: String::new(),
+                })
+                .collect(),
+            created: 1,
+            updated: 1,
+            ..Item::default()
+        };
+        let mut snapshot = Snapshot::default();
+        for item in [
+            item("one", "New dashboard", &["a"]),
+            item("two", "Idle thing", &[]),
+        ] {
+            snapshot.items.insert(item.id.clone(), item);
+        }
+        assert!(overview.view == View::Current);
+        overview.set_items(Some(snapshot.clone()));
+        assert!(
+            overview.view == View::Items,
+            "the panel opens on work items"
+        );
+
+        let ctx = egui::Context::default();
+        crate::apply_chrome_style(&ctx, 13.0);
+        let run = |overview: &mut Overview, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    overview.show(ctx);
+                },
+            )
+        };
+        let find = |output: &egui::FullOutput, text: &str| {
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == text => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+        };
+        let shown = |overview: &mut Overview| {
+            run(overview, vec![]);
+            run(overview, vec![])
+        };
+        let click = |overview: &mut Overview, text: &str| {
+            let output = shown(overview);
+            let pos = find(&output, text)
+                .unwrap_or_else(|| panic!("Missing {text}"))
+                .center();
+            run(overview, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                run(
+                    overview,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    }],
+                );
+            }
+        };
+        let top = |output: &egui::FullOutput, text: &str| {
+            find(output, text)
+                .unwrap_or_else(|| panic!("Missing {text}"))
+                .top()
+        };
+
+        let output = shown(&mut overview);
+        // The item with live sessions leads; its sessions and their sub-agents sit under it.
+        let order = [
+            "New dashboard",
+            "In progress | 1 session",
+            "Task a",
+            "Task c",
+            "Idle thing",
+            "Planned | no live session",
+            "Unassigned",
+            "Task u",
+        ];
+        for pair in order.windows(2) {
+            assert!(
+                top(&output, pair[0]) < top(&output, pair[1]),
+                "{} must be above {}",
+                pair[0],
+                pair[1]
+            );
+        }
+        for text in [
+            "Items",
+            "Agent working",
+            "No live session",
+            "feature/one",
+            "New item",
+        ] {
+            assert!(find(&output, text).is_some(), "Missing {text}");
+        }
+        assert!(find(&output, "PTT-128").is_some());
+        // The sub-agent's state counts for the item it works in.
+        let child = live_session("c", 1).key();
+        overview.store.records.get_mut(&child).unwrap().state = State::NeedsYou;
+        let output = shown(&mut overview);
+        assert!(
+            find(&output, "Agent working").is_none(),
+            "one session needing the user outranks another still working"
+        );
+        // With a filter on, only items that have matching sessions remain.
+        overview.filter = Filter::NeedsYou;
+        let output = shown(&mut overview);
+        assert!(find(&output, "New dashboard").is_some() && find(&output, "Task c").is_some());
+        assert!(find(&output, "Idle thing").is_none() && find(&output, "Task u").is_none());
+        overview.filter = Filter::All;
+
+        // Clicking a card folds its sessions away without touching the others.
+        click(&mut overview, "New dashboard");
+        let output = shown(&mut overview);
+        assert!(find(&output, "Task a").is_none() && find(&output, "Task c").is_none());
+        assert!(find(&output, "Task u").is_some() && find(&output, "Rename").is_some());
+        // A session taking focus in a folded item unfolds it.
+        overview.sync_focus(1);
+        let output = shown(&mut overview);
+        assert!(find(&output, "Task a").is_some());
+
+        // The card's actions and the session's item menu ask for edits; they do not apply them.
+        overview.actions.clear();
+        let closes = find(&output, "Close item").unwrap();
+        assert!(
+            closes.top() < top(&output, "Task a"),
+            "the first card is the live one"
+        );
+        click(&mut overview, "Close item");
+        assert!(matches!(
+            overview.actions.pop(),
+            Some(OverviewAction::Item(Edit::Close { id, closed: true })) if id == "one"
+        ));
+        click(&mut overview, "Rename");
+        let output = shown(&mut overview);
+        assert!(
+            overview.text_input_active(),
+            "typing must not reach the terminal"
+        );
+        assert!(find(&output, "Save").is_some());
+        click(&mut overview, "Cancel");
+        shown(&mut overview);
+        assert!(!overview.text_input_active());
+        click(&mut overview, "New item");
+        assert!(matches!(
+            overview.actions.pop(),
+            Some(OverviewAction::Item(Edit::Create { .. }))
+        ));
+
+        // A closed item stays listed while one of its sessions is; an idle closed one does not.
+        for item in snapshot.items.values_mut() {
+            item.closed = true;
+        }
+        overview.set_items(Some(snapshot));
+        let output = shown(&mut overview);
+        assert!(find(&output, "Done | 1 session").is_some() && find(&output, "Reopen").is_some());
+        assert!(find(&output, "Idle thing").is_none());
+
+        // Turned off, the panel is the plain session list again.
+        overview.set_items(None);
+        assert!(overview.view == View::Current);
+        let output = shown(&mut overview);
+        assert!(find(&output, "Unassigned").is_none() && find(&output, "New item").is_none());
+        assert!(find(&output, "Task a").is_some() && find(&output, "Task u").is_some());
     }
 
     #[test]

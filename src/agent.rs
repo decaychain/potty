@@ -163,6 +163,10 @@ pub struct Record {
     /// Checked-out branch in `cwd`; empty outside a repository or on a detached HEAD.
     #[serde(default)]
     pub branch: String,
+    /// The repository's `origin` as `host/path`, without scheme, credentials or `.git`; empty
+    /// if it has none. Unlike `repo`, it names the same repository on every host.
+    #[serde(default)]
+    pub remote: String,
     #[serde(default)]
     pub lineage: Lineage,
     #[serde(default)]
@@ -227,6 +231,7 @@ impl Record {
             && valid_text(&self.cwd, 4096)
             && valid_text(&self.repo, 4096)
             && valid_text(&self.branch, 256)
+            && valid_text(&self.remote, 512)
             && self.lineage.pids.len() <= Lineage::MAX
             && self
                 .parent
@@ -294,6 +299,7 @@ impl Store {
                 old.cwd = incoming.cwd.clone();
                 old.repo = incoming.repo.clone();
                 old.branch = incoming.branch.clone();
+                old.remote = incoming.remote.clone();
                 old.host = incoming.host.clone();
             }
             if incoming.prompt_at > old.prompt_at {
@@ -414,11 +420,19 @@ pub fn ancestors() -> Vec<u32> {
     pids
 }
 
-/// The main worktree and checked-out branch for `cwd`, read from Git's files without running it.
-pub fn git(cwd: &std::path::Path) -> Option<(String, String)> {
-    let read = |p: &std::path::Path| {
+/// What Git's own files say about a working directory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Git {
+    pub repo: String,
+    pub branch: String,
+    pub remote: String,
+}
+
+/// The main worktree, checked-out branch and `origin` for `cwd`, read without running Git.
+pub fn git(cwd: &std::path::Path) -> Option<Git> {
+    let read = |p: &std::path::Path, max: u64| {
         let meta = std::fs::metadata(p).ok()?;
-        (meta.is_file() && meta.len() <= 4096)
+        (meta.is_file() && meta.len() <= max)
             .then(|| std::fs::read_to_string(p).ok())
             .flatten()
     };
@@ -431,30 +445,80 @@ pub fn git(cwd: &std::path::Path) -> Option<(String, String)> {
     let git_dir = if dot.is_dir() {
         dot
     } else {
-        dir.join(read(&dot)?.trim().strip_prefix("gitdir:")?.trim())
+        dir.join(read(&dot, 4096)?.trim().strip_prefix("gitdir:")?.trim())
     };
     // Linked worktrees share the main repository's Git directory; name the item after that one.
-    let repo = match read(&git_dir.join("commondir")) {
+    let (repo, common) = match read(&git_dir.join("commondir"), 4096) {
         Some(rel) => {
             let common = git_dir.join(rel.trim());
             let common = common.canonicalize().unwrap_or(common);
             match common.parent() {
                 Some(parent) if common.file_name().is_some_and(|n| n == ".git") => {
-                    parent.to_path_buf()
+                    (parent.to_path_buf(), common)
                 }
-                _ => common,
+                _ => (common.clone(), common),
             }
         }
-        None => dir.to_path_buf(),
+        None => (dir.to_path_buf(), git_dir.clone()),
     };
-    let head = read(&git_dir.join("HEAD"))?;
+    let head = read(&git_dir.join("HEAD"), 4096)?;
     let branch = head
         .trim()
         .strip_prefix("ref: refs/heads/")
         .unwrap_or_default();
     let repo = repo.to_string_lossy();
-    (valid_text(&repo, 4096) && valid_text(branch, 256))
-        .then(|| (repo.into_owned(), branch.to_owned()))
+    let remote = read(&common.join("config"), 256 * 1024)
+        .and_then(|config| origin(&config))
+        .unwrap_or_default();
+    (valid_text(&repo, 4096) && valid_text(branch, 256)).then(|| Git {
+        repo: repo.into_owned(),
+        branch: branch.to_owned(),
+        remote,
+    })
+}
+
+/// `remote.origin.url` from a Git config file, normalized. Includes are not followed.
+fn origin(config: &str) -> Option<String> {
+    let mut inside = false;
+    for line in config.lines().map(str::trim) {
+        if line.starts_with('[') {
+            let section: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            inside = section.eq_ignore_ascii_case("[remote\"origin\"]");
+        } else if inside
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("url")
+        {
+            return remote(value.trim().trim_matches('"'));
+        }
+    }
+    None
+}
+
+/// `host/path` for a remote URL in any of Git's spellings. Never keeps a user name, password
+/// or token; a local path is not a remote and yields nothing.
+pub fn remote(url: &str) -> Option<String> {
+    let (authority, path) = match url.split_once("://") {
+        Some((_, rest)) => rest.split_once('/')?,
+        // The scp-like form `user@host:path`. A single letter is a Windows drive instead.
+        None => url
+            .split_once(':')
+            .filter(|(host, _)| host.len() > 1 && !host.contains(['/', '\\']))?,
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = host.split(':').next()?.to_ascii_lowercase();
+    let path = path.trim_matches('/');
+    let path = path
+        .strip_suffix(".git")
+        .unwrap_or(path)
+        .trim_end_matches('/');
+    let remote = format!("{host}/{path}");
+    (!host.is_empty()
+        && !path.is_empty()
+        && valid_text(&remote, 512)
+        && !remote.contains(char::is_whitespace))
+    .then_some(remote)
 }
 
 /// Normalize only documented root-session events. Missing identities never create fake sessions.
@@ -491,6 +555,7 @@ pub fn hook(
             .to_owned(),
         repo: String::new(),
         branch: String::new(),
+        remote: String::new(),
         lineage: Lineage::default(),
         parent: None,
         parent_at: 0,
@@ -814,10 +879,25 @@ mod tests {
         std::fs::create_dir_all(main.join("src/deep")).unwrap();
         let main = main.canonicalize().unwrap();
         let repo = main.to_string_lossy().into_owned();
+        let found = |branch: &str, remote: &str| {
+            Some(Git {
+                repo: repo.clone(),
+                branch: branch.into(),
+                remote: remote.into(),
+            })
+        };
         assert_eq!(
             git(&main.join("src/deep")),
-            Some((repo.clone(), "feature/PTT-128-dashboard".into()))
+            found("feature/PTT-128-dashboard", "")
         );
+        write(
+            main.join(".git/config"),
+            "[core]\n\turl = wrong\n[remote \"upstream\"]\n\turl = https://example.com/up/stream.git\n\
+             [remote \"origin\"]\n\turl = https://user:secret@GitLab.example.com:8443/group/sub/app.git\n\
+             \tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+        );
+        let remote = "gitlab.example.com/group/sub/app";
+        assert_eq!(git(&main), found("feature/PTT-128-dashboard", remote));
         // A linked worktree reports its own branch and the repository it belongs to.
         let linked = base.join("linked");
         let private = main.join(".git/worktrees/linked");
@@ -827,13 +907,13 @@ mod tests {
             linked.join(".git"),
             &format!("gitdir: {}\n", private.display()),
         );
-        assert_eq!(git(&linked), Some((repo.clone(), "fix/replay".into())));
+        assert_eq!(git(&linked), found("fix/replay", remote));
         // A detached HEAD has no branch; outside a repository there is nothing to report.
         write(
             main.join(".git/HEAD"),
             "0123456789abcdef0123456789abcdef01234567\n",
         );
-        assert_eq!(git(&main), Some((repo, String::new())));
+        assert_eq!(git(&main), found("", remote));
         let outside = base.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         // The temporary directory itself may sit inside a checkout on a developer machine.
@@ -841,6 +921,33 @@ mod tests {
             assert_eq!(git(&outside), None);
         }
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn remotes_normalize_to_one_name_and_never_keep_credentials() {
+        for url in [
+            "git@gitlab.example.com:group/app.git",
+            "ssh://git@gitlab.example.com:2222/group/app.git",
+            "https://gitlab.example.com/group/app",
+            "https://oauth2:glpat-secret@GitLab.Example.com/group/app.git/",
+            "git://gitlab.example.com/group/app.git",
+        ] {
+            assert_eq!(
+                remote(url).as_deref(),
+                Some("gitlab.example.com/group/app"),
+                "{url}"
+            );
+        }
+        for url in [
+            "/srv/git/app.git",
+            "../app",
+            "file:///srv/git/app.git",
+            "C:\\repos\\app",
+            "https://gitlab.example.com/",
+            "",
+        ] {
+            assert_eq!(remote(url), None, "{url}");
+        }
     }
 
     fn sample() -> Record {

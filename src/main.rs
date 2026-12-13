@@ -3099,6 +3099,7 @@ struct App {
     overview: overview::Overview,
     overview_remote: HashMap<String, ConnId>,
     contexts: Option<potty::contexts::Repository>,
+    items: Option<potty::items::Repository>,
     context_remote: HashMap<String, ConnId>,
     context_panes: HashMap<(String, String), PaneId>,
 
@@ -3303,6 +3304,7 @@ impl App {
             overview: overview::Overview::live(),
             overview_remote: HashMap::new(),
             contexts: None,
+            items: None,
             context_remote: HashMap::new(),
             context_panes: HashMap::new(),
             dirty: std::collections::HashSet::new(),
@@ -4561,8 +4563,10 @@ impl App {
                                 json: potty::agent::Message::json(dismissal),
                             }));
                     }
-                    self.overview_remote.insert(record.key(), conn);
+                    let key = record.key();
+                    self.overview_remote.insert(key.clone(), conn);
                     self.overview.store.merge(record);
+                    self.observe_item(&key);
                     self.request_redraw();
                     return;
                 }
@@ -5216,9 +5220,13 @@ impl App {
     /// family/size changed (and then force a refit of every terminal, since the cell box moved).
     fn apply_config(&mut self, new: Config) {
         let contexts_changed = new.saved_contexts != self.config.saved_contexts;
+        let items_changed = new.work_items != self.config.work_items;
         let font_changed =
             new.font_family != self.config.font_family || new.font_size != self.config.font_size;
         self.config = new;
+        if items_changed {
+            self.configure_items();
+        }
         if contexts_changed {
             self.configure_contexts();
         }
@@ -5262,6 +5270,41 @@ impl App {
                 }
             }
             state.window.request_redraw();
+        }
+    }
+
+    fn configure_items(&mut self) {
+        if !self.config.work_items {
+            self.items = None;
+            self.overview.set_items(None);
+            return;
+        }
+        if self.items.is_none() {
+            match potty::items::Repository::open_default() {
+                Ok(repo) => self.items = Some(repo),
+                Err(err) => self.overview.context_error = Some(format!("Work items: {err}")),
+            }
+        }
+        if let Some(repo) = &self.items {
+            self.overview.set_items(Some(repo.snapshot.clone()));
+            // Sessions that reported before the store opened still get their items.
+            let keys: Vec<String> = self.overview.store.records.keys().cloned().collect();
+            for key in keys {
+                self.observe_item(&key);
+            }
+        }
+    }
+
+    /// Apply the automatic work-item rules to a session's merged record.
+    fn observe_item(&mut self, key: &str) {
+        let (Some(repo), Some(record)) = (&mut self.items, self.overview.store.records.get(key))
+        else {
+            return;
+        };
+        match repo.observe(record) {
+            Ok(true) => self.overview.set_items(Some(repo.snapshot.clone())),
+            Ok(false) => {}
+            Err(err) => self.overview.context_error = Some(format!("Work items: {err}")),
         }
     }
 
@@ -6271,6 +6314,26 @@ impl App {
                         self.overview.open = false;
                     }
                 }
+                overview::OverviewAction::RefreshItems => {
+                    if let Some(repo) = &mut self.items {
+                        match repo.refresh() {
+                            Ok(()) => self.overview.set_items(Some(repo.snapshot.clone())),
+                            Err(err) => {
+                                self.overview.context_error = Some(format!("Work items: {err}"))
+                            }
+                        }
+                    }
+                }
+                overview::OverviewAction::Item(edit) => {
+                    if let Some(repo) = &mut self.items {
+                        if let Err(err) = repo.apply(&edit) {
+                            self.overview.context_error = Some(format!("Work items: {err}"));
+                            // The edit may have lost to another window; show what is stored.
+                            let _ = repo.refresh();
+                        }
+                        self.overview.set_items(Some(repo.snapshot.clone()));
+                    }
+                }
                 overview::OverviewAction::RefreshContexts => {
                     if let Some(repo) = &mut self.contexts {
                         match repo.refresh() {
@@ -6546,6 +6609,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         self.config = Config::load(&self.config_path);
         self.configure_contexts();
+        self.configure_items();
 
         // The handle (not the instance) is what's kept: a rebuild after device loss needs a
         // brand-new instance, and by then the `ActiveEventLoop` is no longer in hand.
@@ -6830,6 +6894,7 @@ impl ApplicationHandler<UserEvent> for App {
                         Err(err) => self.overview.context_failed(err.to_string()),
                     }
                 }
+                self.observe_item(&key);
                 self.request_redraw();
             }
             UserEvent::PeerNotify(note) => self.on_peer_note(note),

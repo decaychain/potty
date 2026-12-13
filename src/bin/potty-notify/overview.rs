@@ -165,9 +165,10 @@ pub fn run() -> bool {
             } else {
                 Some(PathBuf::from(&record.cwd))
             };
-            if let Some((repo, branch)) = cwd.and_then(|cwd| agent::git(&cwd)) {
-                record.repo = repo;
-                record.branch = branch;
+            if let Some(git) = cwd.and_then(|cwd| agent::git(&cwd)) {
+                record.repo = git.repo;
+                record.branch = git.branch;
+                record.remote = git.remote;
             }
             record
         };

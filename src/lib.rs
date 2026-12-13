@@ -5,6 +5,7 @@
 
 pub mod agent;
 pub mod contexts;
+pub mod items;
 pub mod notify;
 pub mod osc133;
 pub mod proto;
