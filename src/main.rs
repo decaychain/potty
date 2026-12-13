@@ -118,7 +118,7 @@ enum UserEvent {
     PaneExited(PaneId),
     /// An attention note arrived from this instance's own helper/socket path.
     Notify(feed::Note),
-    OverviewRecord(potty::agent::Record),
+    OverviewRecord(Box<potty::agent::Record>),
     /// A note forwarded by another live potty instance. Already fanned out; don't rebroadcast it.
     PeerNotify(feed::Note),
     /// Another instance's feed asked this process to activate one of its notes.
@@ -6343,7 +6343,7 @@ impl App {
                         .and_then(|id| self.connections.get(id))
                     {
                         let _ = conn.outbound.try_send(Frame::Control(Control::Notify {
-                            json: potty::agent::Message::json(record),
+                            json: potty::agent::Message::json(*record),
                         }));
                     }
                 }
@@ -6820,7 +6820,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Notify(note) => self.on_local_note(note),
             UserEvent::OverviewRecord(record) => {
                 let key = record.key();
-                self.overview.store.merge(record);
+                self.overview.store.merge(*record);
                 if let Some(repo) = &mut self.contexts
                     && let Some(record) = self.overview.store.records.get(&key)
                 {
@@ -7216,7 +7216,7 @@ fn spawn_notify_listener(proxy: EventLoopProxy<UserEvent>, instance_path: &Path)
 
 fn handle_notify_line(proxy: &EventLoopProxy<UserEvent>, line: &str) {
     if let Some(record) = potty::agent::Message::parse(line) {
-        let _ = proxy.send_event(UserEvent::OverviewRecord(record));
+        let _ = proxy.send_event(UserEvent::OverviewRecord(Box::new(record)));
         return;
     }
     if let Ok(msg) = serde_json::from_str::<feed::InstanceMessage>(line) {

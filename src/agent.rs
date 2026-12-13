@@ -92,6 +92,64 @@ impl Background {
     }
 }
 
+/// Which process an agent session runs in, as seen by its hooks. Process IDs only mean something
+/// on the agent's own host and transport, so lineages are compared within one origin and host.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Lineage {
+    /// Ancestors of the hook helper, nearest first. Until `settled`, the front may still hold a
+    /// per-invocation wrapper such as the `sh -c` an agent runs its hooks through.
+    #[serde(default)]
+    pub pids: Vec<u32>,
+    /// Set by SessionStart only. A newer value is a new agent process and replaces `pids`.
+    #[serde(default)]
+    pub at: u64,
+    /// Two hook reports agreed on `pids`, so only long-lived processes remain.
+    #[serde(default)]
+    pub settled: bool,
+}
+
+impl Lineage {
+    const MAX: usize = 32;
+
+    fn merge(&mut self, incoming: &Lineage) {
+        if incoming.pids.is_empty() || (incoming.at != 0 && incoming.at < self.at) {
+            return;
+        }
+        if self.pids.is_empty() || incoming.at > self.at || (incoming.settled && !self.settled) {
+            let at = self.at.max(incoming.at);
+            *self = incoming.clone();
+            self.at = at;
+            return;
+        }
+        let shared = self
+            .pids
+            .iter()
+            .rev()
+            .zip(incoming.pids.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if shared == 0 || (self.settled && shared < self.pids.len()) {
+            // Same session ID from another process and no SessionStart: start over.
+            self.pids = incoming.pids.clone();
+            self.settled = incoming.settled;
+        } else {
+            self.pids.drain(..self.pids.len() - shared);
+            self.settled = true;
+        }
+    }
+
+    fn ends_with(&self, other: &Lineage) -> bool {
+        self.pids.ends_with(&other.pids)
+    }
+}
+
+/// The session that started this one. Scoped to the same origin and host as the child.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Parent {
+    pub tool: Tool,
+    pub session: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Record {
     pub origin: String,
@@ -99,6 +157,19 @@ pub struct Record {
     pub session: String,
     pub host: String,
     pub cwd: String,
+    /// Main worktree of the Git repository containing `cwd`; empty outside a repository.
+    #[serde(default)]
+    pub repo: String,
+    /// Checked-out branch in `cwd`; empty outside a repository or on a detached HEAD.
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub lineage: Lineage,
+    #[serde(default)]
+    pub parent: Option<Parent>,
+    /// When `parent` was decided, including the decision that there is none. Zero is undecided.
+    #[serde(default)]
+    pub parent_at: u64,
     pub pane: Option<u64>,
     pub state: State,
     pub state_at: u64,
@@ -135,6 +206,18 @@ impl Record {
     pub fn visible(&self) -> bool {
         self.revision() > self.dismissed
     }
+    /// Whether it is still open if this session is a sub-agent. Saved contexts wait for the
+    /// answer so a sub-agent's first hook cannot replace its parent as the pane's session.
+    pub fn parent_pending(&self) -> bool {
+        self.parent_at == 0 && !self.lineage.pids.is_empty()
+    }
+    pub fn parent_key(&self) -> Option<String> {
+        let parent = self.parent.as_ref()?;
+        Some(
+            serde_json::to_string(&(&self.origin, &self.host, parent.tool, &parent.session))
+                .unwrap(),
+        )
+    }
     pub fn valid(&self) -> bool {
         !self.origin.is_empty()
             && valid_text(&self.origin, 1024)
@@ -142,6 +225,13 @@ impl Record {
             && valid_text(&self.session, 256)
             && valid_text(&self.host, 256)
             && valid_text(&self.cwd, 4096)
+            && valid_text(&self.repo, 4096)
+            && valid_text(&self.branch, 256)
+            && self.lineage.pids.len() <= Lineage::MAX
+            && self
+                .parent
+                .as_ref()
+                .is_none_or(|p| !p.session.is_empty() && valid_text(&p.session, 256))
             && valid_text(&self.prompt, 8192)
             && valid_text(&self.response, 8192)
             && self.briefing.as_ref().is_none_or(Briefing::valid)
@@ -186,11 +276,24 @@ impl Store {
         }
         let key = incoming.key();
         if let Some(old) = self.records.get_mut(&key) {
+            // A redelivered report is not a second observation of the process tree.
+            if incoming.state_at > old.state_at
+                || incoming.lineage.at > old.lineage.at
+                || incoming.lineage.settled
+            {
+                old.lineage.merge(&incoming.lineage);
+            }
+            if incoming.parent_at > old.parent_at {
+                old.parent = incoming.parent.clone();
+                old.parent_at = incoming.parent_at;
+            }
             if incoming.state_at > old.state_at {
                 old.state = incoming.state;
                 old.state_at = incoming.state_at;
                 old.pane = incoming.pane;
                 old.cwd = incoming.cwd.clone();
+                old.repo = incoming.repo.clone();
+                old.branch = incoming.branch.clone();
                 old.host = incoming.host.clone();
             }
             if incoming.prompt_at > old.prompt_at {
@@ -211,8 +314,9 @@ impl Store {
             }
             old.dismissed = old.dismissed.max(incoming.dismissed);
         } else {
-            self.records.insert(key, incoming);
+            self.records.insert(key.clone(), incoming);
         }
+        self.resolve_parent(&key);
         while self.records.len() > MAX_RECORDS {
             let key = self
                 .records
@@ -224,6 +328,133 @@ impl Store {
             self.records.remove(&key);
         }
     }
+}
+
+impl Store {
+    /// Decide once, as soon as the session's lineage has settled, whether another live session
+    /// started it. A session in a descendant process is a child whatever its parent is doing.
+    /// One sharing the parent's process is a child only if the parent was mid-turn, which is
+    /// what separates an in-process sub-agent from a fresh conversation in the same program.
+    fn resolve_parent(&mut self, key: &str) {
+        let Some(child) = self.records.get(key) else {
+            return;
+        };
+        if child.parent_at != 0 || !child.lineage.settled {
+            return;
+        }
+        let candidates = self.records.iter().filter(|(k, r)| {
+            k.as_str() != key
+                && r.origin == child.origin
+                && r.host == child.host
+                && r.state != State::Ended
+                && r.lineage.settled
+                && child.lineage.ends_with(&r.lineage)
+        });
+        let parent = candidates
+            .filter(|(_, r)| {
+                r.lineage.pids.len() < child.lineage.pids.len()
+                    || (matches!(r.state, State::Working | State::NeedsYou)
+                        && r.lineage.at != 0
+                        && r.lineage.at < child.lineage.at)
+            })
+            // Nearest process first; within one process, the session that has been there longest.
+            .max_by_key(|(_, r)| {
+                let started = if r.lineage.at == 0 {
+                    u64::MAX
+                } else {
+                    r.lineage.at
+                };
+                (r.lineage.pids.len(), std::cmp::Reverse(started))
+            })
+            .map(|(_, r)| Parent {
+                tool: r.tool,
+                session: r.session.clone(),
+            });
+        let child = self.records.get_mut(key).unwrap();
+        child.parent = parent;
+        child.parent_at = now();
+    }
+
+    /// Sessions whose parent is `key`, for display under it.
+    pub fn children(&self, key: &str) -> impl Iterator<Item = &Record> {
+        self.records
+            .values()
+            .filter(move |r| r.parent_key().as_deref() == Some(key))
+    }
+}
+
+/// Ancestors of this process, nearest first. Empty where the platform offers no cheap answer.
+pub fn ancestors() -> Vec<u32> {
+    let mut pids = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        let mut pid = "self".to_owned();
+        while pids.len() < Lineage::MAX {
+            // The command name may contain spaces and parentheses; fields resume after the last.
+            let Some(parent) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|s| {
+                    s.rsplit_once(')')?
+                        .1
+                        .split_whitespace()
+                        .nth(1)?
+                        .parse::<u32>()
+                        .ok()
+                })
+            else {
+                break;
+            };
+            if parent <= 1 {
+                break;
+            }
+            pids.push(parent);
+            pid = parent.to_string();
+        }
+    }
+    pids
+}
+
+/// The main worktree and checked-out branch for `cwd`, read from Git's files without running it.
+pub fn git(cwd: &std::path::Path) -> Option<(String, String)> {
+    let read = |p: &std::path::Path| {
+        let meta = std::fs::metadata(p).ok()?;
+        (meta.is_file() && meta.len() <= 4096)
+            .then(|| std::fs::read_to_string(p).ok())
+            .flatten()
+    };
+    let (dir, dot) = cwd
+        .ancestors()
+        .take(64)
+        .map(|dir| (dir, dir.join(".git")))
+        .find(|(_, dot)| dot.exists())?;
+    // A linked worktree or submodule has a `.git` file pointing at its own Git directory.
+    let git_dir = if dot.is_dir() {
+        dot
+    } else {
+        dir.join(read(&dot)?.trim().strip_prefix("gitdir:")?.trim())
+    };
+    // Linked worktrees share the main repository's Git directory; name the item after that one.
+    let repo = match read(&git_dir.join("commondir")) {
+        Some(rel) => {
+            let common = git_dir.join(rel.trim());
+            let common = common.canonicalize().unwrap_or(common);
+            match common.parent() {
+                Some(parent) if common.file_name().is_some_and(|n| n == ".git") => {
+                    parent.to_path_buf()
+                }
+                _ => common,
+            }
+        }
+        None => dir.to_path_buf(),
+    };
+    let head = read(&git_dir.join("HEAD"))?;
+    let branch = head
+        .trim()
+        .strip_prefix("ref: refs/heads/")
+        .unwrap_or_default();
+    let repo = repo.to_string_lossy();
+    (valid_text(&repo, 4096) && valid_text(branch, 256))
+        .then(|| (repo.into_owned(), branch.to_owned()))
 }
 
 /// Normalize only documented root-session events. Missing identities never create fake sessions.
@@ -258,6 +489,11 @@ pub fn hook(
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_owned(),
+        repo: String::new(),
+        branch: String::new(),
+        lineage: Lineage::default(),
+        parent: None,
+        parent_at: 0,
         pane,
         state,
         state_at: ts,
@@ -390,6 +626,223 @@ mod tests {
         assert!(legacy.background.is_none());
         assert_eq!(legacy.background_at, 0);
     }
+    /// One hook report from a session whose helper saw `pids` above it, at logical time `at`.
+    fn report(session: &str, event: &str, pids: &[u32], at: u64) -> Record {
+        let payload = serde_json::json!({"hook_event_name":event, "session_id":session});
+        let mut record = hook(Tool::Claude, &payload, "o".into(), "h".into(), Some(1)).unwrap();
+        record.state_at = at;
+        record.lineage = Lineage {
+            pids: pids.to_vec(),
+            at: if event == "SessionStart" { at } else { 0 },
+            settled: false,
+        };
+        record
+    }
+    fn key(session: &str) -> String {
+        report(session, "Stop", &[], 1).key()
+    }
+    /// A root agent in process 100, started from shell 10 under terminal 5, now mid-turn.
+    fn root() -> Store {
+        let mut store = Store::default();
+        store.merge(report("root", "SessionStart", &[900, 100, 10, 5], 1));
+        assert!(store.records[&key("root")].parent_pending());
+        store.merge(report("root", "PreToolUse", &[901, 100, 10, 5], 2));
+        let root = &store.records[&key("root")];
+        assert_eq!(
+            root.lineage.pids,
+            [100, 10, 5],
+            "the hook wrapper is dropped"
+        );
+        assert!(root.lineage.settled && root.parent.is_none() && !root.parent_pending());
+        store
+    }
+
+    #[test]
+    fn an_agent_started_by_another_agents_process_is_its_child() {
+        let mut store = root();
+        store.merge(report(
+            "child",
+            "SessionStart",
+            &[950, 200, 150, 100, 10, 5],
+            3,
+        ));
+        assert!(
+            store.records[&key("child")].parent_pending(),
+            "one report cannot tell a wrapper from the agent"
+        );
+        store.merge(report(
+            "child",
+            "PreToolUse",
+            &[951, 200, 150, 100, 10, 5],
+            4,
+        ));
+        let child = store.records[&key("child")].clone();
+        assert_eq!(child.parent_key(), Some(key("root")));
+        assert_eq!(store.children(&key("root")).count(), 1);
+        // A grandchild belongs to the nearest agent, not to the root.
+        store.merge(report(
+            "grand",
+            "SessionStart",
+            &[960, 300, 200, 150, 100, 10, 5],
+            5,
+        ));
+        store.merge(report(
+            "grand",
+            "Stop",
+            &[961, 300, 200, 150, 100, 10, 5],
+            6,
+        ));
+        assert_eq!(
+            store.records[&key("grand")].parent_key(),
+            Some(key("child"))
+        );
+        // The decision is kept when the parent later ends or the child reports again.
+        store.merge(report("root", "SessionEnd", &[902, 100, 10, 5], 7));
+        store.merge(report("child", "Stop", &[952, 200, 150, 100, 10, 5], 8));
+        assert_eq!(store.records[&key("child")].parent, child.parent);
+        // A client that receives the daemon's records adopts its decision without redoing it.
+        let mut client = Store::default();
+        client.merge(store.records[&key("child")].clone());
+        assert_eq!(client.records[&key("child")].parent, child.parent);
+        let wire = Message::json(child.clone());
+        assert_eq!(Message::parse(&wire).unwrap().parent, child.parent);
+    }
+
+    #[test]
+    fn a_later_session_from_the_same_shell_is_not_a_child() {
+        // The first agent was killed without a SessionEnd, so it still reads as working.
+        let mut store = root();
+        store.merge(report("next", "SessionStart", &[910, 400, 10, 5], 3));
+        store.merge(report("next", "PreToolUse", &[911, 400, 10, 5], 4));
+        let next = &store.records[&key("next")];
+        assert!(next.parent.is_none() && !next.parent_pending());
+        // Sessions on another transport or host never relate, whatever their process IDs.
+        for (origin, host) in [("other", "h"), ("o", "other")] {
+            for (event, pids, at) in [
+                ("SessionStart", [950, 200, 100, 10, 5], 5),
+                ("PreToolUse", [951, 200, 100, 10, 5], 6),
+            ] {
+                let mut record = report("elsewhere", event, &pids, at);
+                record.origin = origin.into();
+                record.host = host.into();
+                store.merge(record);
+            }
+        }
+        assert!(store.records.values().all(|r| r.parent.is_none()));
+    }
+
+    #[test]
+    fn a_session_sharing_the_process_is_a_child_only_while_its_parent_is_mid_turn() {
+        let mut store = root();
+        store.merge(report("sub", "SessionStart", &[920, 100, 10, 5], 3));
+        store.merge(report("sub", "PreToolUse", &[921, 100, 10, 5], 4));
+        assert_eq!(store.records[&key("sub")].parent_key(), Some(key("root")));
+        // A second sub-agent attaches to the session that owns the process, not to its sibling.
+        store.merge(report("sub2", "SessionStart", &[922, 100, 10, 5], 5));
+        store.merge(report("sub2", "PreToolUse", &[923, 100, 10, 5], 6));
+        assert_eq!(store.records[&key("sub2")].parent_key(), Some(key("root")));
+
+        // The same program starting a fresh conversation after the turn ended is a new root.
+        let mut store = root();
+        store.merge(report("root", "Stop", &[902, 100, 10, 5], 3));
+        store.merge(report("fresh", "SessionStart", &[930, 100, 10, 5], 4));
+        store.merge(report("fresh", "UserPromptSubmit", &[931, 100, 10, 5], 5));
+        assert!(store.records[&key("fresh")].parent.is_none());
+        // So is one that replaced an ended session in that process.
+        let mut store = root();
+        store.merge(report("root", "SessionEnd", &[902, 100, 10, 5], 3));
+        store.merge(report("cleared", "SessionStart", &[930, 100, 10, 5], 4));
+        store.merge(report("cleared", "PreToolUse", &[931, 100, 10, 5], 5));
+        assert!(store.records[&key("cleared")].parent.is_none());
+    }
+
+    #[test]
+    fn lineage_ignores_redelivery_and_follows_a_session_into_a_new_process() {
+        let mut store = Store::default();
+        let start = report("a", "SessionStart", &[900, 100, 10, 5], 1);
+        store.merge(start.clone());
+        store.merge(start);
+        assert!(
+            !store.records[&key("a")].lineage.settled,
+            "the same report twice is one observation"
+        );
+        store.merge(report("a", "PreToolUse", &[901, 100, 10, 5], 2));
+        assert_eq!(store.records[&key("a")].lineage.pids, [100, 10, 5]);
+        // Resumed elsewhere with no SessionStart: start over instead of keeping only the shell.
+        store.merge(report("a", "PreToolUse", &[990, 400, 10, 5], 3));
+        assert!(!store.records[&key("a")].lineage.settled);
+        store.merge(report("a", "PreToolUse", &[991, 400, 10, 5], 4));
+        assert_eq!(store.records[&key("a")].lineage.pids, [400, 10, 5]);
+        // A SessionStart replaces the process outright, and a stale one is ignored.
+        store.merge(report("a", "SessionStart", &[995, 500, 10, 5], 5));
+        assert_eq!(store.records[&key("a")].lineage.pids, [995, 500, 10, 5]);
+        let mut stale = report("a", "SessionStart", &[900, 100, 10, 5], 1);
+        stale.state_at = 6;
+        store.merge(stale);
+        assert_eq!(store.records[&key("a")].lineage.pids, [995, 500, 10, 5]);
+        // Reports without process information change nothing and leave nothing pending.
+        let mut legacy = serde_json::to_value(report("old", "Stop", &[], 1)).unwrap();
+        for field in ["lineage", "parent", "parent_at", "repo", "branch"] {
+            legacy.as_object_mut().unwrap().remove(field);
+        }
+        let legacy: Record = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.valid() && !legacy.parent_pending());
+        store.merge(legacy);
+        assert!(store.records[&key("old")].parent.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ancestors_start_at_the_parent_process() {
+        let pids = ancestors();
+        assert_eq!(pids.first(), Some(&std::os::unix::process::parent_id()));
+        assert!(!pids.contains(&std::process::id()) && !pids.contains(&1));
+    }
+
+    #[test]
+    fn git_reads_branch_and_main_worktree_without_running_git() {
+        let base = std::env::temp_dir().join(format!("potty-git-{}-{}", std::process::id(), now()));
+        let write = |path: std::path::PathBuf, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let main = base.join("main");
+        write(
+            main.join(".git/HEAD"),
+            "ref: refs/heads/feature/PTT-128-dashboard\n",
+        );
+        std::fs::create_dir_all(main.join("src/deep")).unwrap();
+        let main = main.canonicalize().unwrap();
+        let repo = main.to_string_lossy().into_owned();
+        assert_eq!(
+            git(&main.join("src/deep")),
+            Some((repo.clone(), "feature/PTT-128-dashboard".into()))
+        );
+        // A linked worktree reports its own branch and the repository it belongs to.
+        let linked = base.join("linked");
+        let private = main.join(".git/worktrees/linked");
+        write(private.join("HEAD"), "ref: refs/heads/fix/replay\n");
+        write(private.join("commondir"), "../..\n");
+        write(
+            linked.join(".git"),
+            &format!("gitdir: {}\n", private.display()),
+        );
+        assert_eq!(git(&linked), Some((repo.clone(), "fix/replay".into())));
+        // A detached HEAD has no branch; outside a repository there is nothing to report.
+        write(
+            main.join(".git/HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        );
+        assert_eq!(git(&main), Some((repo, String::new())));
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        // The temporary directory itself may sit inside a checkout on a developer machine.
+        if !base.ancestors().any(|dir| dir.join(".git").exists()) {
+            assert_eq!(git(&outside), None);
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     fn sample() -> Record {
         hook(Tool::Codex, &serde_json::json!({"hook_event_name":"UserPromptSubmit", "session_id":"a", "prompt":"Fix it"}), "origin".into(), "host".into(), Some(1)).unwrap()
     }

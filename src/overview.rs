@@ -7,6 +7,7 @@ use crate::{
 
 const MIN_TERMINAL_WIDTH: f32 = 440.0;
 const MIN_PANEL_WIDTH: f32 = 340.0;
+const SUBAGENT_INDENT: f32 = 14.0;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum View {
@@ -269,7 +270,7 @@ pub struct Overview {
 
 pub enum OverviewAction {
     Open(String),
-    Dismiss(potty::agent::Record),
+    Dismiss(Box<potty::agent::Record>),
     EditContext(potty::contexts::Message),
     OpenContext { owner: String, id: String },
     RefreshContexts,
@@ -702,7 +703,7 @@ impl Overview {
                 for session in SAMPLES {
                     if self.matches(session, self.filter) && !self.is_docked(session.id) {
                         ui.push_id(session.id, |ui| {
-                            self.row(ui, session, "Agent briefing", false, None)
+                            self.row(ui, session, "Agent briefing", false, None, (0, 0))
                         });
                     }
                 }
@@ -1054,7 +1055,14 @@ impl Overview {
                 milestones: &milestones,
             };
             let response = ui.push_id(&key, |ui| {
-                self.row(ui, &row, "Last recorded briefing", briefing.is_none(), None)
+                self.row(
+                    ui,
+                    &row,
+                    "Last recorded briefing",
+                    briefing.is_none(),
+                    None,
+                    (0, 0),
+                )
             });
             if self.reveal_item.as_deref() == Some(&key)
                 || (self.reveal_focus
@@ -1243,7 +1251,8 @@ impl Overview {
                             self.dismissed.insert(key.to_owned());
                         } else if let Some(record) = self.store.records.get_mut(key) {
                             record.dismissed = record.revision();
-                            self.actions.push(OverviewAction::Dismiss(record.clone()));
+                            self.actions
+                                .push(OverviewAction::Dismiss(Box::new(record.clone())));
                         }
                         self.expanded = None;
                     }
@@ -1382,7 +1391,48 @@ impl Overview {
                 None => (1, 0, r.origin.clone(), r.host.clone(), r.pane, key),
             }
         });
+        // A sub-agent follows the session that started it. One whose parent is not listed
+        // (filtered out, docked, dismissed) keeps its own place.
+        let listed: std::collections::HashSet<String> = records.iter().map(|r| r.key()).collect();
+        let nested = |r: &potty::agent::Record| r.parent_key().filter(|key| listed.contains(key));
+        let (mut pending, roots): (Vec<_>, Vec<_>) =
+            records.into_iter().partition(|r| nested(r).is_some());
+        let mut records = Vec::with_capacity(listed.len());
+        for root in roots {
+            let mut family = vec![root];
+            let mut next = 0;
+            while next < family.len() {
+                let key = family[next].key();
+                let (children, rest) = pending
+                    .into_iter()
+                    .partition(|r| nested(r).as_deref() == Some(key.as_str()));
+                pending = rest;
+                let at = next + 1;
+                family.splice(at..at, children);
+                next += 1;
+            }
+            records.extend(family);
+        }
+        // Only a parent cycle could strand a row here; show it rather than lose it.
+        records.extend(pending);
         records
+    }
+
+    /// How deep `record` sits under listed ancestors, for indentation.
+    fn depth(&self, record: &potty::agent::Record, listed: &[potty::agent::Record]) -> usize {
+        let mut depth = 0;
+        let mut key = record.parent_key();
+        while let Some(parent) = key
+            .as_ref()
+            .and_then(|key| listed.iter().find(|r| &r.key() == key))
+        {
+            depth += 1;
+            if depth >= 4 {
+                break;
+            }
+            key = parent.parent_key();
+        }
+        depth
     }
 
     fn live_rows(&mut self, ui: &mut egui::Ui) {
@@ -1405,8 +1455,9 @@ impl Overview {
             ui.add_space(20.0);
             ui.label(egui::RichText::new("No sessions").color(chrome_muted()));
         }
-        for r in records {
+        for r in &records {
             let key = r.key();
+            let depth = self.depth(r, &records);
             let custom_title = self
                 .context_refs
                 .get(&key)
@@ -1479,6 +1530,20 @@ impl Overview {
                 .as_ref()
                 .map(|b| b.milestones.iter().map(String::as_str).collect())
                 .unwrap_or_default();
+            let place = if r.branch.is_empty() {
+                r.cwd.clone()
+            } else {
+                format!("{} | {}", r.branch, r.cwd)
+            };
+            let subagents = self
+                .store
+                .children(&key)
+                .filter(|c| c.visible() && c.state != State::Ended)
+                .fold((0, 0), |(all, busy), c| {
+                    let busy =
+                        busy + usize::from(matches!(c.state, State::Working | State::NeedsYou));
+                    (all + 1, busy)
+                });
             let row = SampleSession {
                 id: &key,
                 title: custom_title.as_deref().unwrap_or_else(|| {
@@ -1487,13 +1552,16 @@ impl Overview {
                         .map(|b| b.title.as_str())
                         .unwrap_or(&fallback_title)
                 }),
-                tool: match r.tool {
-                    potty::notify::Tool::Codex => "Codex",
-                    potty::notify::Tool::Claude => "Claude",
-                    _ => "Agent",
+                tool: match (r.tool, r.parent.is_some()) {
+                    (potty::notify::Tool::Codex, false) => "Codex",
+                    (potty::notify::Tool::Claude, false) => "Claude",
+                    (_, false) => "Agent",
+                    (potty::notify::Tool::Codex, true) => "Sub-agent | Codex",
+                    (potty::notify::Tool::Claude, true) => "Sub-agent | Claude",
+                    (_, true) => "Sub-agent",
                 },
                 host: &r.host,
-                cwd: &r.cwd,
+                cwd: &place,
                 state: WorkState::from_live(r.state),
                 availability: (r.state != State::Ended && !self.locations.contains_key(&key))
                     .then_some("Pane unavailable"),
@@ -1509,7 +1577,18 @@ impl Overview {
                 .filter(|b| b.tasks > 0 && r.state != State::Ended)
                 .map(|b| (b, r.background_at));
             let response = ui.push_id(&key, |ui| {
-                self.row(ui, &row, source, prompt_only, background)
+                let mut draw = |ui: &mut egui::Ui| {
+                    self.row(ui, &row, source, prompt_only, background, subagents)
+                };
+                if depth == 0 {
+                    return draw(ui);
+                }
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_space(SUBAGENT_INDENT * depth as f32);
+                    ui.vertical(draw).inner
+                })
+                .inner
             });
             if reveal.as_deref() == Some(&key) || self.reveal_item.as_deref() == Some(&key) {
                 response.inner.scroll_to_me(None);
@@ -1534,6 +1613,7 @@ impl Overview {
         source: &str,
         prompt_only: bool,
         background_tasks: Option<(&potty::agent::Background, u64)>,
+        subagents: (usize, usize),
     ) -> egui::Response {
         let expanded = self.expanded.as_deref() == Some(session.id);
         let linked = self.locations.get(session.id).copied();
@@ -1632,6 +1712,21 @@ impl Overview {
                                 "Last reported at turn end, {}m ago. Refreshed on the next turn end; not a live process check.",
                                 potty::agent::now().saturating_sub(at) / 60_000_000_000,
                             ));
+                    }
+                    if subagents.0 > 0 {
+                        let label = format!(
+                            "Sub-agents: {}{}",
+                            subagents.0,
+                            if subagents.1 > 0 {
+                                format!(" ({} working)", subagents.1)
+                            } else {
+                                String::new()
+                            },
+                        );
+                        ui.label(egui::RichText::new(label).small().color(chrome_muted()))
+                            .on_hover_text(
+                                "Sessions this one started that have not ended. Listed below it.",
+                            );
                     }
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
@@ -2504,6 +2599,111 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["a", "b", "c"]
         );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn sub_agents_are_listed_and_indented_under_the_session_that_started_them() {
+        use potty::agent::{Parent, State};
+        let mut overview = Overview::live();
+        overview.open = true;
+        // Named so that plain key order would list the child first and the grandchild last.
+        for (session, parent) in [
+            ("m-root", None),
+            ("a-child", Some("m-root")),
+            ("z-grandchild", Some("a-child")),
+            ("b-other", None),
+        ] {
+            let mut record = live_session(session, if session == "b-other" { 2 } else { 1 });
+            record.branch = "feature/PTT-128".into();
+            record.cwd = "/work/app".into();
+            if let Some(parent) = parent {
+                record.parent = Some(Parent {
+                    tool: potty::notify::Tool::Claude,
+                    session: parent.into(),
+                });
+                record.parent_at = 1;
+            }
+            overview
+                .locations
+                .insert(record.key(), record.pane.unwrap());
+            overview.store.merge(record);
+        }
+        let order = |overview: &Overview| {
+            overview
+                .sorted_records()
+                .into_iter()
+                .map(|r| r.session)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order(&overview),
+            ["m-root", "a-child", "z-grandchild", "b-other"]
+        );
+
+        let ctx = egui::Context::default();
+        crate::apply_chrome_style(&ctx, 13.0);
+        let frame = |overview: &mut Overview| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    overview.show(ctx);
+                },
+            )
+        };
+        let left = |output: &egui::FullOutput, text: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == text => {
+                        Some(t.visual_bounding_rect().left())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing {text}"))
+        };
+        frame(&mut overview);
+        let output = frame(&mut overview);
+        let root = left(&output, "Task m-root");
+        assert_eq!(left(&output, "Task b-other"), root);
+        assert_eq!(left(&output, "Task a-child"), root + SUBAGENT_INDENT);
+        assert_eq!(
+            left(&output, "Task z-grandchild"),
+            root + 2.0 * SUBAGENT_INDENT
+        );
+        // The branch leads the location, where truncation spares it; children say what they are.
+        left(&output, "Claude | host | feature/PTT-128 | /work/app");
+        left(
+            &output,
+            "Sub-agent | Claude | host | feature/PTT-128 | /work/app",
+        );
+        left(&output, "Sub-agents: 1 (1 working)");
+
+        // Ended sub-agents leave the count and, by default, the list.
+        let grandchild = live_session("z-grandchild", 1).key();
+        overview.store.records.get_mut(&grandchild).unwrap().state = State::Ended;
+        assert_eq!(order(&overview), ["m-root", "a-child", "b-other"]);
+        // A sub-agent whose parent is filtered out still shows, at the top level.
+        let child = live_session("a-child", 1).key();
+        overview.store.records.get_mut(&child).unwrap().state = State::NeedsYou;
+        overview.filter = Filter::NeedsYou;
+        assert_eq!(order(&overview), ["a-child"]);
+        frame(&mut overview);
+        let output = frame(&mut overview);
+        assert_eq!(left(&output, "Task a-child"), root);
+        overview.filter = Filter::All;
+        // So does one whose parent was docked.
+        overview
+            .temporary_dock
+            .insert(live_session("m-root", 1).key());
+        assert_eq!(order(&overview), ["a-child", "b-other"]);
     }
 
     #[test]

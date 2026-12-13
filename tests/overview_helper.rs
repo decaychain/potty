@@ -385,3 +385,80 @@ fn missing_transport_does_not_fail_hooks_or_inject_context() {
     assert!(result.status.success());
     assert!(result.stdout.is_empty());
 }
+
+/// Real processes stand in for the agents: `sh` for each agent program, with the helper started
+/// through a wrapper shell (as Claude Code runs hooks) or directly.
+#[cfg(target_os = "linux")]
+#[test]
+fn hooks_from_a_real_process_tree_nest_a_child_agent_and_report_its_branch() {
+    let hooks = ClaudeHooks::new();
+    let repo = hooks.dir.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feature/PTT-128\n").unwrap();
+    let repo = repo.canonicalize().unwrap();
+    let payload = |event: &str, session: &str| {
+        serde_json::json!({"hook_event_name":event, "session_id":session, "cwd":repo}).to_string()
+    };
+    let agent = |script: &str| {
+        Command::new("sh")
+            .args(["-c", script])
+            .env("HELPER", env!("CARGO_BIN_EXE_potty-notify"))
+            .env("POTTY_NOTIFY", &hooks.socket)
+            .env("POTTY_PANE", "17")
+            .env("ROOT_START", payload("SessionStart", "root"))
+            .env("ROOT_WORK", payload("PreToolUse", "root"))
+            .env("CHILD_START", payload("SessionStart", "child"))
+            .env("CHILD_WORK", payload("PreToolUse", "child"))
+            .env("NEXT_START", payload("SessionStart", "next"))
+            .env("NEXT_WORK", payload("PreToolUse", "next"))
+            .spawn()
+            .unwrap()
+    };
+    // The trailing `:` keeps each shell alive as a process of its own instead of exec'ing.
+    let mut root = agent(
+        r#"
+wrapped() { printf '%s' "$1" | sh -c '"$0" --tool claude --overview-hook >/dev/null; :' "$HELPER"; }
+wrapped "$ROOT_START"
+wrapped "$ROOT_WORK"
+sh -c '
+direct() { printf "%s" "$1" | "$HELPER" --tool codex --overview-hook >/dev/null; }
+direct "$CHILD_START"
+direct "$CHILD_WORK"
+:'
+:"#,
+    );
+    assert!(root.wait().unwrap().success());
+    // The first agent never reported an end, as when it is killed. A later one is still a root.
+    let mut next = agent(
+        r#"
+direct() { printf '%s' "$1" | "$HELPER" --tool claude --overview-hook >/dev/null; }
+direct "$NEXT_START"
+direct "$NEXT_WORK"
+:"#,
+    );
+    assert!(next.wait().unwrap().success());
+
+    let mut store = potty::agent::Store::default();
+    for _ in 0..6 {
+        store.merge(hooks.read());
+    }
+    let find = |session: &str| {
+        store
+            .records
+            .values()
+            .find(|r| r.session == session)
+            .unwrap()
+    };
+    let (parent, child, later) = (find("root"), find("child"), find("next"));
+    assert!(parent.lineage.settled && parent.parent.is_none());
+    assert_eq!(parent.lineage.pids[..2], [root.id(), std::process::id()]);
+    assert_eq!(child.tool, potty::notify::Tool::Codex);
+    assert_eq!(child.lineage.pids[1], root.id());
+    assert_eq!(child.parent_key(), Some(parent.key()));
+    assert_eq!(later.lineage.pids[..2], [next.id(), std::process::id()]);
+    assert!(later.parent.is_none() && !later.parent_pending());
+    for record in [parent, child, later] {
+        assert_eq!(record.repo, repo.to_string_lossy());
+        assert_eq!(record.branch, "feature/PTT-128");
+    }
+}

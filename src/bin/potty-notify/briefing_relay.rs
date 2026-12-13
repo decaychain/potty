@@ -254,6 +254,7 @@ impl Relay {
         }
         let mut update = record.clone();
         update.state_at = 0;
+        update.lineage = Default::default();
         update.background = None;
         update.background_at = 0;
         update.prompt.clear();

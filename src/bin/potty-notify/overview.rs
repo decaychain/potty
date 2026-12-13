@@ -150,9 +150,25 @@ pub fn run() -> bool {
             record.briefing = Some(b);
             record
         } else {
-            let Some(record) = agent::hook(tool, &v, origin, super::hostname(), pane) else {
+            let Some(mut record) = agent::hook(tool, &v, origin, super::hostname(), pane) else {
                 return Ok(());
             };
+            // Only hooks describe the agent's process: a briefing runs in the agent's sandbox.
+            let started = v.get("hook_event_name").and_then(|v| v.as_str()) == Some("SessionStart");
+            record.lineage = agent::Lineage {
+                pids: agent::ancestors(),
+                at: if started { record.state_at } else { 0 },
+                settled: false,
+            };
+            let cwd = if record.cwd.is_empty() {
+                std::env::current_dir().ok()
+            } else {
+                Some(PathBuf::from(&record.cwd))
+            };
+            if let Some((repo, branch)) = cwd.and_then(|cwd| agent::git(&cwd)) {
+                record.repo = repo;
+                record.branch = branch;
+            }
             record
         };
         send(Path::new(&socket), &Message::json(record.clone())).map_err(|e| e.to_string())?;

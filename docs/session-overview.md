@@ -167,8 +167,50 @@ Click a session row to switch to its pane; an already-expanded inactive row stay
 Clicking it again while focused toggles its briefing. The focused pane's
 rows are highlighted, and switching panes or reopening the panel reveals its first matching
 row. Filters are respected, and ordinary updates do not pull the list away from manual scrolling.
-Sessions sharing a resolved pane are adjacent, without assuming a parent/child relationship.
+Sessions sharing a resolved pane are adjacent. Sharing a pane alone never makes one session the
+child of another; see **Sub-agents** below for when it does.
 Prompt excerpts, including the expanded stale-briefing prompt, are limited to four wrapped lines.
+
+### Sub-agents
+
+A session started by another agent is listed directly under it, indented, and labelled
+**Sub-agent** in its location line. The parent row shows **Sub-agents: N (M working)** for those
+that have not ended. This covers an agent CLI launched from another agent's tool call (Claude
+running `codex exec`, or the reverse) and sub-agents that report under their own session ID.
+Hook events that carry an `agent_id` are still ignored, as before.
+
+Potty does not rely on either agent's hook payload for this. On Linux, every overview hook
+reports the helper's ancestor process IDs. Two reports from a session settle which of them are
+long-lived (the first may include the shell an agent runs its hooks through). A session is then
+a sub-agent of another live session on the same host and transport when:
+
+- its agent runs in a process started by the other's, whatever the other is doing; or
+- it shares the other's process, started later, and the other was mid-turn (working or waiting
+  for approval). A fresh conversation in the same program after a turn has ended is not a child.
+
+The decision is made once, by whichever store first sees the settled session (the GUI locally,
+`potty-session` remotely), and is kept when the parent later ends. A session that ends before its
+second hook, or that only ever published briefings, stays a top-level row. A sub-agent whose
+parent is filtered out, docked, or dismissed is shown at the top level, still labelled.
+
+Sub-agents never become a pane's saved context and never replace their parent's: a session is
+saved only once it is known not to be one. With an updated helper this delays a new session's
+first saved record until its second hook event, normally the first prompt.
+
+Without process information nothing is nested and behaviour is unchanged: on macOS and Windows,
+with an older `potty-notify`, or for remote sessions whose `potty-session` predates this feature
+(an older daemon drops the new fields). Update **potty-notify** on each host and start a new
+**potty-session** to get nesting for remote sessions; hooks need no reinstallation. Process IDs
+are compared only among records currently held in memory, so a reused ID can in principle
+mislabel a session; no such case is handled specially.
+
+### Git branch
+
+Each hook also reports the checked-out branch for the session's working directory and the main
+worktree of its repository, read from Git's own files without running `git`. The branch leads
+the working directory in a row's location line. Linked worktrees report the repository they
+belong to, so sessions in different worktrees of one repository can be related later. A
+detached HEAD reports no branch. The value is refreshed on every hook event.
 
 Claude's [Stop hook](https://code.claude.com/docs/en/hooks#stop-input) can supply a
 `background_tasks` snapshot. Potty shows a count of reported running/pending tasks, with a monitor
@@ -311,7 +353,8 @@ Routine tool-state changes do not rewrite the file; new prompts, responses, and 
 ### Privacy and experiment boundaries
 
 Installing the hooks opts into collecting up to 1600 characters from submitted prompts and
-final responses, along with session IDs, host, working directory, and agent-written reports.
+final responses, along with session IDs, host, working directory, repository path, Git branch,
+the helper's ancestor process IDs, and agent-written reports.
 These can contain sensitive project information. Live overview records travel through the existing
 private socket/SSH path. Context history now stores these excerpts and reports on the owning host's
 disk, together with user annotations, until forgotten or evicted as described above. The optional relay also

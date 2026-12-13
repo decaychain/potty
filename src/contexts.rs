@@ -360,6 +360,11 @@ impl Repository {
         if !record.valid() {
             return Ok(false);
         }
+        // A sub-agent works in its parent's pane but is not that pane's work: saving it would
+        // replace the parent as the context's session. Wait until the answer is known.
+        if record.parent.is_some() || record.parent_pending() {
+            return Ok(false);
+        }
         if let Some(context) = self.snapshot.for_record(record)
             && let Some(pane) = record.pane
         {
@@ -572,6 +577,35 @@ mod tests {
             "hook_event_name":"UserPromptSubmit", "session_id":session, "prompt":"Implement a dashboard", "cwd":"/tmp"
         }), "process-1".into(), "host".into(), Some(pane)).unwrap()
     }
+    #[test]
+    fn a_sub_agent_never_replaces_its_parent_as_the_panes_session() {
+        let temp = Temp::new();
+        let mut repo = temp.repo();
+        let parent = record("parent", 1);
+        assert!(repo.observe(&parent).unwrap());
+        let id = repo.snapshot.for_record(&parent).unwrap().id.clone();
+        // Its first hook arrives before anyone can tell whose it is: wait for the answer.
+        let mut child = record("child", 1);
+        child.lineage.pids = vec![200, 100];
+        assert!(child.parent_pending());
+        assert!(!repo.observe(&child).unwrap());
+        child.parent = Some(agent::Parent {
+            tool: parent.tool,
+            session: parent.session.clone(),
+        });
+        child.parent_at = 1;
+        assert!(!repo.observe(&child).unwrap());
+        assert_eq!(repo.snapshot.contexts.len(), 1);
+        assert_eq!(repo.snapshot.contexts[&id].sessions[0].session, "parent");
+        // Once known to be a root, a session in that pane takes the context over as before.
+        let mut successor = record("successor", 1);
+        successor.lineage.pids = vec![300];
+        successor.parent_at = 1;
+        assert!(repo.observe(&successor).unwrap());
+        assert_eq!(repo.snapshot.contexts.len(), 1);
+        assert_eq!(repo.snapshot.contexts[&id].sessions[0].session, "successor");
+    }
+
     #[test]
     fn docking_survives_restart_updates_and_annotation_edits() {
         let temp = Temp::new();
