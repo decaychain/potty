@@ -38,6 +38,10 @@ struct DockEntry {
     key: String,
     title: String,
     state: WorkState,
+    /// For a work item: its ID, and who has to act next.
+    item: Option<(String, &'static str, egui::Color32)>,
+    /// The sessions behind the entry, the one to switch to first.
+    sessions: Vec<String>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -278,6 +282,8 @@ pub struct Overview {
     temporary_dock: std::collections::HashSet<String>,
     pending_docks: std::collections::HashMap<(String, String), PendingDock>,
     reveal_item: Option<String>,
+    /// A work item to scroll to, by ID.
+    reveal_work_item: Option<String>,
     /// Work items as last stored; `None` while the feature is off.
     items: Option<potty::items::Snapshot>,
     collapsed_items: std::collections::HashSet<String>,
@@ -566,7 +572,12 @@ impl Overview {
                 } else {
                     self.snapshots
                         .values()
-                        .any(|s| s.contexts.values().any(|c| c.annotation.kept || c.docked))
+                        .flat_map(|s| s.contexts.values())
+                        .any(|c| c.annotation.kept || self.context_docked(c))
+                        || self
+                            .items
+                            .as_ref()
+                            .is_some_and(|s| s.items.values().any(|item| item.docked))
                         || self.store.records.values().any(|record| {
                             record.listed()
                                 && (record.state != potty::agent::State::Ended
@@ -876,7 +887,8 @@ impl Overview {
             && self.focused_pane.is_some()
             && dock
                 .iter()
-                .any(|e| self.locations.get(&e.key).copied() == self.focused_pane);
+                .flat_map(|e| &e.sessions)
+                .any(|key| self.locations.get(key).copied() == self.focused_pane);
         let dock_height = if dock.is_empty() {
             0.0
         } else {
@@ -933,7 +945,26 @@ impl Overview {
         }
     }
 
+    /// Whether a session is in the dock. One that belongs to a work item is docked with the
+    /// item, and only with it: a session on its own in the dock would be missing from its item.
     fn is_docked(&self, key: &str) -> bool {
+        match self.store.records.get(key).and_then(|r| self.item_of(r)) {
+            Some(item) => item.docked,
+            None => self.docked_alone(key),
+        }
+    }
+
+    /// Whether a saved context is in the dock as an entry of its own.
+    fn context_docked(&self, context: &potty::contexts::Context) -> bool {
+        context.docked
+            && context
+                .sessions
+                .last()
+                .is_none_or(|r| self.item_of(r).is_none())
+    }
+
+    /// The session's own dock mark, which does not count while it belongs to a work item.
+    fn docked_alone(&self, key: &str) -> bool {
         self.temporary_dock.contains(key)
             || self.context_refs.get(key).is_some_and(|(owner, id)| {
                 self.snapshots
@@ -952,13 +983,15 @@ impl Overview {
                     key: s.id.into(),
                     title: s.title.into(),
                     state: s.state,
+                    item: None,
+                    sessions: vec![s.id.into()],
                 })
                 .collect();
         }
         let mut entries = Vec::new();
         let mut represented = std::collections::HashSet::new();
         for (key, record) in &self.store.records {
-            if !record.listed() || !self.is_docked(key) {
+            if !record.listed() || self.item_of(record).is_some() || !self.is_docked(key) {
                 continue;
             }
             let context = self.context_refs.get(key).and_then(|(owner, id)| {
@@ -983,21 +1016,54 @@ impl Overview {
                 key: key.clone(),
                 title,
                 state: WorkState::from_live(record.state),
+                item: None,
+                sessions: vec![key.clone()],
+            });
+        }
+        let docked = self.items.iter().flat_map(|s| s.items.values());
+        for item in docked.filter(|item| item.docked) {
+            let mut live: Vec<_> = self
+                .store
+                .records
+                .values()
+                .filter(|r| r.listed() && r.state != potty::agent::State::Ended)
+                .filter(|r| self.item_of(r).is_some_and(|i| i.id == item.id))
+                .collect();
+            // The one that needs the user first, then one that has answered, then the latest.
+            live.sort_by_key(|r| {
+                let rank = match r.state {
+                    potty::agent::State::NeedsYou => 0,
+                    potty::agent::State::ResponseReady => 1,
+                    _ => 2,
+                };
+                (rank, std::cmp::Reverse(r.state_at))
+            });
+            let (label, color) = self.ball(item, &live);
+            entries.push(DockEntry {
+                key: format!("item:{}", item.id),
+                title: item.title().to_owned(),
+                state: WorkState::Saved,
+                item: Some((item.id.clone(), label, color)),
+                sessions: live.iter().map(|r| r.key()).collect(),
             });
         }
         // A docked context remains reachable even after its pane or daemon has gone away.
         for (owner, snapshot) in &self.snapshots {
             for (id, context) in &snapshot.contexts {
-                if !context.docked || represented.contains(&(owner.clone(), id.clone())) {
+                if !self.context_docked(context)
+                    || represented.contains(&(owner.clone(), id.clone()))
+                {
                     continue;
                 }
                 let key = format!("context:{owner}:{id}");
                 self.context_refs
                     .insert(key.clone(), (owner.clone(), id.clone()));
                 entries.push(DockEntry {
+                    sessions: vec![key.clone()],
                     key,
                     title: context.title().into(),
                     state: WorkState::Saved,
+                    item: None,
                 });
             }
         }
@@ -1005,9 +1071,9 @@ impl Overview {
         entries
     }
 
-    fn dock_button(&mut self, ui: &mut egui::Ui, key: &str, docked: bool) {
-        let persistent = self
-            .context_refs
+    /// The saved context that remembers on its host whether this session is docked.
+    fn dock_context(&self, key: &str) -> Option<(String, String, potty::contexts::Context)> {
+        self.context_refs
             .get(key)
             .filter(|_| !self.temporary_dock.contains(key))
             .and_then(|(owner, id)| {
@@ -1020,7 +1086,11 @@ impl Overview {
                     )
                 })
             })
-            .and_then(|(owner, id, context)| context.map(|c| (owner, id, c)));
+            .and_then(|(owner, id, context)| context.map(|c| (owner, id, c)))
+    }
+
+    fn dock_button(&mut self, ui: &mut egui::Ui, key: &str, docked: bool) {
+        let persistent = self.dock_context(key);
         let enabled = persistent.as_ref().is_none_or(|(owner, id, _)| {
             self.writable_owners.contains(owner)
                 && !self
@@ -1038,34 +1108,13 @@ impl Overview {
         };
         if ui
             .add_enabled_ui(enabled, |ui| {
-                dock_icon_button(ui, docked).on_hover_text(tooltip)
+                dock_icon_button(ui, docked, "session", 24.0).on_hover_text(tooltip)
             })
             .inner
             .on_disabled_hover_text(tooltip)
             .clicked()
         {
-            if let Some((owner, id, context)) = persistent {
-                self.pending_docks.insert(
-                    (owner.clone(), id.clone()),
-                    PendingDock {
-                        expected: context.edited,
-                        docked,
-                        started: std::time::Instant::now(),
-                    },
-                );
-                self.actions.push(OverviewAction::EditContext(
-                    potty::contexts::Message::Dock {
-                        owner,
-                        id,
-                        expected: context.edited,
-                        docked,
-                    },
-                ));
-            } else if docked {
-                self.temporary_dock.insert(key.into());
-            } else {
-                self.temporary_dock.remove(key);
-            }
+            self.request_dock(key, docked);
             if docked {
                 self.expanded = None;
             } else {
@@ -1092,29 +1141,90 @@ impl Overview {
         }
     }
 
+    /// Ask the owning host to dock or undock a session, or do it for this window only where
+    /// that is not possible.
+    fn request_dock(&mut self, key: &str, docked: bool) {
+        let persistent = self.dock_context(key);
+        if let Some((owner, id, context)) = persistent {
+            self.pending_docks.insert(
+                (owner.clone(), id.clone()),
+                PendingDock {
+                    expected: context.edited,
+                    docked,
+                    started: std::time::Instant::now(),
+                },
+            );
+            self.actions.push(OverviewAction::EditContext(
+                potty::contexts::Message::Dock {
+                    owner,
+                    id,
+                    expected: context.edited,
+                    docked,
+                },
+            ));
+        } else if docked {
+            self.temporary_dock.insert(key.into());
+        } else {
+            self.temporary_dock.remove(key);
+        }
+    }
+
+    /// The dock entry's control that puts a work item back in the list.
+    fn restore_item_button(&mut self, ui: &mut egui::Ui, id: &str) {
+        if !dock_icon_button(ui, false, "work item", 24.0)
+            .on_hover_text("Restore work item from dock")
+            .clicked()
+        {
+            return;
+        }
+        self.actions
+            .push(OverviewAction::Item(potty::items::Edit::Dock {
+                id: id.to_owned(),
+                docked: false,
+            }));
+        self.view = View::Items;
+        self.search.clear();
+        self.filter = Filter::All;
+        self.collapsed_items.remove(id);
+        self.reveal_work_item = Some(id.to_owned());
+    }
+
     fn dock_row(&mut self, ui: &mut egui::Ui, entry: &DockEntry) {
-        let linked = self.locations.get(&entry.key).copied();
-        let focused = linked.is_some() && linked == self.focused_pane;
+        let target = entry
+            .sessions
+            .iter()
+            .find(|key| self.locations.contains_key(*key));
+        let linked = target.is_some();
+        let focused = self.focused_pane.is_some()
+            && entry
+                .sessions
+                .iter()
+                .any(|key| self.locations.get(key).copied() == self.focused_pane);
+        let (status, color) = match &entry.item {
+            Some((_, label, color)) => ((*label).to_owned(), *color),
+            None if entry.state == WorkState::Saved => ("Saved".to_owned(), entry.state.color()),
+            None if !linked && !self.demo => (
+                format!("Last: {}", entry.state.label().to_lowercase()),
+                entry.state.color(),
+            ),
+            None => (entry.state.label().to_owned(), entry.state.color()),
+        };
         let background = ui.painter().add(egui::Shape::Noop);
         let response = ui
             .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.set_min_height(24.0);
-                    self.dock_button(ui, &entry.key, false);
-                    let status = if entry.state == WorkState::Saved {
-                        "Saved".to_owned()
-                    } else if linked.is_none() && !self.demo {
-                        format!("Last: {}", entry.state.label().to_lowercase())
-                    } else {
-                        entry.state.label().to_owned()
-                    };
+                    match &entry.item {
+                        Some((id, ..)) => self.restore_item_button(ui, id),
+                        None => self.dock_button(ui, &entry.key, false),
+                    }
                     let status_width = ui.fonts_mut(|fonts| {
                         fonts
                             .layout_no_wrap(
                                 status.clone(),
                                 egui::TextStyle::Small.resolve(ui.style()),
-                                entry.state.color(),
+                                color,
                             )
                             .size()
                             .x
@@ -1131,11 +1241,7 @@ impl Overview {
                                 .on_hover_text(&entry.title);
                         },
                     );
-                    ui.label(
-                        egui::RichText::new(status)
-                            .small()
-                            .color(entry.state.color()),
-                    );
+                    ui.label(egui::RichText::new(status).small().color(color));
                 });
             })
             .response;
@@ -1156,11 +1262,15 @@ impl Overview {
                 response.scroll_to_me(None);
             }
         }
-        if response.clicked() && linked.is_some() {
-            self.actions.push(OverviewAction::Open(entry.key.clone()));
+        if response.clicked()
+            && let Some(key) = target
+        {
+            self.actions.push(OverviewAction::Open(key.clone()));
         }
-        response.on_hover_text(if linked.is_some() {
+        response.on_hover_text(if linked {
             "Switch to pane"
+        } else if entry.item.is_some() {
+            "No open pane; restore the work item to view its details"
         } else {
             "Pane unavailable; restore the item to view its details"
         });
@@ -1184,7 +1294,7 @@ impl Overview {
             .snapshots
             .iter()
             .flat_map(|(owner, s)| s.contexts.values().map(move |c| (owner.clone(), c.clone())))
-            .filter(|(_, c)| !c.docked)
+            .filter(|(_, c)| !self.context_docked(c))
             .filter(|(_, c)| self.view != View::Saved || c.annotation.kept)
             .filter(|(_, c)| {
                 query.is_empty()
@@ -1452,7 +1562,11 @@ impl Overview {
             }
             if self.live_view() {
                 self.item_menu(ui, key);
-                self.dock_button(ui, key, true);
+                // A session in a work item is docked with the item, from the item's card.
+                let record = self.store.records.get(key);
+                if record.and_then(|r| self.item_of(r)).is_none() {
+                    self.dock_button(ui, key, true);
+                }
             }
             if self.demo || self.live_view() {
                 align_right(ui, "Dismiss");
@@ -1886,8 +2000,9 @@ impl Overview {
             .items
             .values()
             .filter(|item| {
-                groups.contains_key(item.id.as_str())
-                    || ((!item.closed || self.show_closed) && self.filter == Filter::All)
+                !item.docked
+                    && (groups.contains_key(item.id.as_str())
+                        || ((!item.closed || self.show_closed) && self.filter == Filter::All))
             })
             .collect();
         order.sort_by_key(|item| match groups.get(item.id.as_str()) {
@@ -1895,16 +2010,13 @@ impl Overview {
             None => (1, u64::MAX - item.updated),
         });
         if order.is_empty() && unassigned.is_empty() {
+            let text = if snapshot.items.values().any(|item| item.docked) {
+                "Nothing to list. Docked work items are below."
+            } else {
+                "No work items. A session on a feature branch starts one, or use New item."
+            };
             ui.add_space(20.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(
-                        "No work items. A session on a feature branch starts one, or use New item.",
-                    )
-                    .color(chrome_muted()),
-                )
-                .wrap(),
-            );
+            ui.add(egui::Label::new(egui::RichText::new(text).color(chrome_muted())).wrap());
         }
         for item in order {
             let live: Vec<&potty::agent::Record> = groups
@@ -1939,17 +2051,13 @@ impl Overview {
         self.reveal_focus = false;
     }
 
-    /// One work item's card. Returns whether its sessions should be listed below it.
-    fn item_header(
-        &mut self,
-        ui: &mut egui::Ui,
+    /// Who has to act next on an item, given its listed sessions.
+    fn ball(
+        &self,
         item: &potty::items::Item,
         live: &[&potty::agent::Record],
-    ) -> bool {
-        use potty::agent::State;
-        use potty::agent::WaitOn;
-        use potty::items::{Edit, Stage};
-        let collapsed = self.collapsed_items.contains(&item.id);
+    ) -> (&'static str, egui::Color32) {
+        use potty::agent::{State, WaitOn};
         let has = |state: State| live.iter().any(|r| r.state == state);
         let waits = |on: Option<WaitOn>| {
             live.iter()
@@ -1964,7 +2072,7 @@ impl Overview {
         } else {
             waiting_on(&observed)
         };
-        let (ball, ball_color) = if has(State::NeedsYou)
+        if has(State::NeedsYou)
             || (!item.closed && item.open_todos() > 0)
             || waits(Some(WaitOn::User))
         {
@@ -1988,7 +2096,20 @@ impl Overview {
             ("No live session", chrome_muted())
         } else {
             ("Idle", chrome_muted())
-        };
+        }
+    }
+
+    /// One work item's card. Returns whether its sessions should be listed below it.
+    fn item_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: &potty::items::Item,
+        live: &[&potty::agent::Record],
+    ) -> bool {
+        use potty::items::{Edit, Stage};
+        let collapsed = self.collapsed_items.contains(&item.id);
+        let observed = self.observed_for(item);
+        let (ball, ball_color) = self.ball(item, live);
         let stage = potty::services::stage(item, observed.iter().copied());
         let sessions = live.iter().filter(|r| r.parent.is_none()).count();
         let mut editor = self
@@ -2272,6 +2393,17 @@ impl Overview {
                                 }
                             }
                         });
+                        let height = ui.spacing().interact_size.y;
+                        if !item.closed
+                            && dock_icon_button(ui, true, "work item", height)
+                                .on_hover_text("Dock this work item with its sessions")
+                                .clicked()
+                        {
+                            edit = Some(Edit::Dock {
+                                id: item.id.clone(),
+                                docked: true,
+                            });
+                        }
                         let label = if item.closed { "Reopen" } else { "Close item" };
                         align_right(ui, label);
                         if ui.small_button(label).clicked() {
@@ -2289,6 +2421,10 @@ impl Overview {
             } else {
                 self.collapsed_items.insert(item.id.clone());
             }
+        }
+        if self.reveal_work_item.as_ref() == Some(&item.id) {
+            card.response.scroll_to_me(None);
+            self.reveal_work_item = None;
         }
         ui.painter().set(
             fill,
@@ -2363,6 +2499,10 @@ impl Overview {
             }
         })
         .on_hover_text("Move this session to another work item");
+        // Docked before it joined the item, it would otherwise drop straight into the dock.
+        if matches!(edit, Some(Edit::Detach { .. })) && self.docked_alone(key) {
+            self.request_dock(key, false);
+        }
         if let Some(edit) = edit {
             self.actions.push(OverviewAction::Item(edit));
         }
@@ -2767,17 +2907,14 @@ fn observed_lines(
     }
 }
 
-fn dock_icon_button(ui: &mut egui::Ui, dock: bool) -> egui::Response {
-    let (_, response) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+/// The dock (down) or restore (up) control for `what`. `height` is that of the row it is in.
+fn dock_icon_button(ui: &mut egui::Ui, dock: bool, what: &str, height: f32) -> egui::Response {
+    let (_, response) = ui.allocate_exact_size(egui::vec2(24.0, height), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
             ui.is_enabled(),
-            if dock {
-                "Dock session"
-            } else {
-                "Restore session"
-            },
+            format!("{} {what}", if dock { "Dock" } else { "Restore" }),
         )
     });
     if ui.is_rect_visible(response.rect) {
@@ -3853,6 +3990,193 @@ mod tests {
             .temporary_dock
             .insert(live_session("m-root", 1).key());
         assert_eq!(order(&overview), ["a-child", "b-other"]);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn a_work_item_is_docked_as_a_whole_and_its_sessions_never_alone() {
+        use potty::agent::State;
+        use potty::contexts::{Annotation, Context};
+        use potty::items::{Edit, Item, Member, Session, Snapshot};
+        let mut overview = Overview::live();
+        overview.open = true;
+        // a and b work on the item; u belongs to none.
+        for (session, pane, state) in [
+            ("a", 1, State::ResponseReady),
+            ("b", 2, State::NeedsYou),
+            ("u", 3, State::Working),
+        ] {
+            let mut record = live_session(session, pane);
+            record.state = state;
+            overview.locations.insert(record.key(), pane);
+            overview.store.merge(record);
+        }
+        let [a, b, u] = ["a", "b", "u"]
+            .map(|s| {
+                overview
+                    .store
+                    .records
+                    .keys()
+                    .find(|k| k.contains(&format!("\"{s}\"")))
+            })
+            .map(|key| key.unwrap().clone());
+        let mut snapshot = Snapshot::default();
+        snapshot.items.insert(
+            "one".into(),
+            Item {
+                id: "one".into(),
+                name: "New dashboard".into(),
+                members: ["a", "b"]
+                    .map(|s| Member {
+                        id: Session::of(&live_session(s, 1)),
+                        title: String::new(),
+                    })
+                    .into(),
+                created: 1,
+                updated: 1,
+                ..Item::default()
+            },
+        );
+        overview.set_items(Some(snapshot.clone()));
+
+        let ctx = egui::Context::default();
+        crate::apply_chrome_style(&ctx, 13.0);
+        let run = |overview: &mut Overview, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    overview.show(ctx);
+                },
+            )
+        };
+        let shown = |overview: &mut Overview| {
+            run(overview, vec![]);
+            run(overview, vec![])
+        };
+        let text = |output: &egui::FullOutput, text: &str| {
+            output.shapes.iter().rev().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == text => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+        };
+        // The centers of the dock (down) or restore (up) controls on screen.
+        let controls = |output: &egui::FullOutput, down: bool| -> Vec<egui::Pos2> {
+            let dip = if down { 5.0 } else { -5.0 };
+            let shapes = output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Path(p)
+                    if p.points.len() == 3
+                        && p.points[2] - p.points[0] == egui::vec2(10.0, 0.0)
+                        && p.points[1] - p.points[0] == egui::vec2(5.0, dip) =>
+                {
+                    Some(egui::Rect::from_points(&p.points).center())
+                }
+                _ => None,
+            });
+            shapes.collect()
+        };
+        let click = |overview: &mut Overview, pos: egui::Pos2| {
+            run(overview, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                run(
+                    overview,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    }],
+                );
+            }
+        };
+
+        // Only the card offers the dock for a member; a session in no item keeps its own.
+        overview.expanded = Some(a.clone());
+        let output = shown(&mut overview);
+        let card = controls(&output, true);
+        assert_eq!(card.len(), 1);
+        assert!((card[0].y - text(&output, "Rename").unwrap().center().y).abs() < 2.0);
+        overview.expanded = Some(u.clone());
+        assert_eq!(controls(&shown(&mut overview), true).len(), 2);
+
+        overview.actions.clear();
+        click(&mut overview, card[0]);
+        assert!(matches!(
+            overview.actions.pop(),
+            Some(OverviewAction::Item(Edit::Dock { id, docked: true })) if id == "one"
+        ));
+        assert!(!overview.is_docked(&a), "the store decides");
+        snapshot.items.get_mut("one").unwrap().docked = true;
+        overview.set_items(Some(snapshot.clone()));
+        overview.expanded = None;
+
+        // One entry stands for the item, and none of its sessions are left in any list.
+        for view in [View::Items, View::Current] {
+            overview.view = view;
+            let output = shown(&mut overview);
+            let entry = text(&output, "New dashboard").unwrap();
+            assert!(entry.top() > text(&output, "Dock").unwrap().top());
+            assert!(text(&output, "Needs you").is_some(), "who has to act next");
+            assert!(text(&output, "Task a").is_none() && text(&output, "Task b").is_none());
+            assert!(text(&output, "Task u").is_some() && text(&output, "All 1").is_some());
+        }
+        // Clicking it switches to the session that needs the user, else one that answered.
+        for (state, expected) in [(State::NeedsYou, &b), (State::Working, &a)] {
+            overview.store.records.get_mut(&b).unwrap().state = state;
+            let output = shown(&mut overview);
+            overview.actions.clear();
+            click(
+                &mut overview,
+                text(&output, "New dashboard").unwrap().center(),
+            );
+            assert!(
+                matches!(overview.actions.pop(), Some(OverviewAction::Open(key)) if &key == expected)
+            );
+        }
+        let output = shown(&mut overview);
+        overview.actions.clear();
+        click(&mut overview, controls(&output, false)[0]);
+        assert!(overview.actions.iter().any(|action| matches!(
+            action,
+            OverviewAction::Item(Edit::Dock { id, docked: false }) if id == "one"
+        )));
+        assert!(overview.view == View::Items);
+        snapshot.items.get_mut("one").unwrap().docked = false;
+        overview.set_items(Some(snapshot.clone()));
+        shown(&mut overview);
+        assert!(overview.reveal_work_item.is_none(), "scrolled to and done");
+
+        // A session docked before it joined the item is listed with the item all the same, and
+        // its saved context does not stand in for it in the dock.
+        let mut contexts = potty::contexts::Snapshot::default();
+        let owner = contexts.owner.clone();
+        contexts.contexts.insert(
+            "work".into(),
+            Context {
+                id: "work".into(),
+                annotation: Annotation::default(),
+                docked: true,
+                edited: 1,
+                updated: 1,
+                sessions: vec![overview.store.records[&a].clone()],
+            },
+        );
+        overview.receive_snapshot(contexts);
+        overview
+            .context_refs
+            .insert(a.clone(), (owner, "work".into()));
+        assert!(!overview.is_docked(&a) && overview.docked_alone(&a));
+        assert!(overview.dock_entries().is_empty());
+        // Without work items the mark counts as it always did.
+        overview.set_items(None);
+        assert!(overview.is_docked(&a));
+        assert_eq!(overview.dock_entries().len(), 1);
     }
 
     #[test]

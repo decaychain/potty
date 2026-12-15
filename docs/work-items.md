@@ -79,9 +79,29 @@ Items with live sessions come first, in session order; the others follow, most r
 first. The **All / Needs you / Ready** filters apply to sessions, and with one active only items
 with matching sessions are shown.
 
-An unfolded card offers **Rename**, **Add to-do**, **Stage** and **Close item**. **New item**,
+An unfolded card offers **Rename**, **Add to-do**, **Stage**, a dock control and **Close item**. **New item**,
 to the right of the filters, creates an empty item to assign sessions to. **Show closed items** in the panel's `...`
 menu lists closed items again, so one closed by mistake can be reopened.
+
+### Docking an item
+
+The down control in an unfolded card's action row moves the whole item, with all its sessions,
+into the [dock](session-overview.md#session-dock) at the bottom of the panel. A session that
+belongs to an item has no dock control of its own, in any view: docked alone it would be missing
+from its item.
+
+The dock entry shows the item's title and who has to act next, as on the card. Click it to
+switch to one of its sessions: one that asks for approval if there is one, else one that has
+answered, else the most recently active. The up control returns the item to the Items view.
+
+A docked item stays docked when its sessions change state, when another session joins it, and
+across restarts. To-dos, nudge offers and merge request lines are not shown in the dock, only
+their effect on the label. Closing an item takes it out of the dock. The state is stored with
+the item, so all your local windows share it.
+
+A session you docked before it joined an item, for example because its agent then created a
+feature branch, is listed under the new item. Taking a session out of its item with **No item**
+returns it to the list, not to the dock.
 
 ### Stages
 

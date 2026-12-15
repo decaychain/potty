@@ -335,6 +335,9 @@ their context menu.
 
 ### Session dock
 
+With [work items](work-items.md#docking-an-item) enabled, a session that belongs to an item is
+docked with the whole item, from the item's card. What follows is about sessions in no item.
+
 The down control moves an item into a compact **Dock** at the bottom of the overview. Each
 entry shows only its title, status, and restore control. Clicking the entry focuses its live
 pane without undocking it. The up control restores and expands the full item. The dock stays

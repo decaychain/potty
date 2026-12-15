@@ -144,6 +144,10 @@ pub struct Item {
     pub stage: Option<Stage>,
     #[serde(default)]
     pub closed: bool,
+    /// Kept in the panel's dock, with all its sessions, instead of in the list. Never set on a
+    /// closed item.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub docked: bool,
     pub created: u64,
     pub updated: u64,
 }
@@ -552,6 +556,11 @@ pub enum Edit {
         id: String,
         closed: bool,
     },
+    /// Move an item into the dock or back to the list.
+    Dock {
+        id: String,
+        docked: bool,
+    },
 }
 
 pub struct Repository {
@@ -756,12 +765,19 @@ impl Repository {
                     let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
                     item.closed = *stage == Some(Stage::Done);
                     item.stage = stage.filter(|s| *s != Stage::Done);
+                    item.docked &= !item.closed;
                     item.updated = now;
                 }
                 Edit::Close { id, closed } => {
                     let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
                     item.closed = *closed;
+                    item.docked &= !item.closed;
                     item.updated = now;
+                }
+                // Not a change to the work, so it does not count for the order of the list.
+                Edit::Dock { id, docked } => {
+                    let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
+                    item.docked = *docked && !item.closed;
                 }
             }
             Ok(())
@@ -1336,6 +1352,50 @@ mod tests {
         })
         .unwrap();
         assert_eq!(only(&repo).stage(), Stage::Done);
+    }
+
+    #[test]
+    fn a_docked_item_stays_docked_until_restored_or_closed() {
+        let temp = Temp::new();
+        let mut repo = temp.repo();
+        repo.observe(&session("a", "laptop", "feature/one"))
+            .unwrap();
+        let (id, updated) = (only(&repo).id.clone(), only(&repo).updated);
+        let dock = |repo: &mut Repository, docked| {
+            let id = id.clone();
+            repo.apply(&Edit::Dock { id, docked }).unwrap();
+        };
+        dock(&mut repo, true);
+        assert!(only(&temp.repo()).docked, "it survives a restart");
+        assert_eq!(only(&repo).updated, updated);
+        // Another session joining is no reason to leave the dock.
+        repo.observe(&session("b", "laptop", "feature/one"))
+            .unwrap();
+        assert!(only(&repo).docked && only(&repo).members.len() == 2);
+        dock(&mut repo, false);
+        assert!(!only(&repo).docked);
+        // Closing undocks, whichever way it is done, and a closed item cannot be docked.
+        for close in [
+            Edit::Close {
+                id: id.clone(),
+                closed: true,
+            },
+            Edit::Stage {
+                id: id.clone(),
+                stage: Some(Stage::Done),
+            },
+        ] {
+            repo.apply(&Edit::Close {
+                id: id.clone(),
+                closed: false,
+            })
+            .unwrap();
+            dock(&mut repo, true);
+            repo.apply(&close).unwrap();
+            assert!(!only(&repo).docked);
+            dock(&mut repo, true);
+            assert!(!only(&repo).docked);
+        }
     }
 
     #[test]
