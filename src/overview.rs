@@ -408,21 +408,25 @@ impl Overview {
         let Some(record) = self.store.records.get(key) else {
             return false;
         };
-        let Some(pane) = self.locations.get(key) else {
-            return false;
-        };
         record.parent.is_none()
             && !record.parent_pending()
-            && !self.store.records.iter().any(|(other_key, other)| {
-                other_key != key
-                    && other.parent.is_none()
-                    && other.state_at >= record.state_at
-                    && (self.locations.get(other_key) == Some(pane)
-                        || (other.origin == record.origin
-                            && other.host == record.host
-                            && record.pane.is_some()
-                            && other.pane == record.pane))
-            })
+            && self.locations.contains_key(key)
+            && !self.session_replaced(key, record)
+    }
+
+    /// Losing a route is temporary; a newer conversation taking over the same pane is not.
+    fn session_replaced(&self, key: &str, record: &potty::agent::Record) -> bool {
+        let pane = self.locations.get(key);
+        self.store.records.iter().any(|(other_key, other)| {
+            other_key != key
+                && other.parent.is_none()
+                && other.state_at >= record.state_at
+                && ((pane.is_some() && self.locations.get(other_key) == pane)
+                    || (other.origin == record.origin
+                        && other.host == record.host
+                        && record.pane.is_some()
+                        && other.pane == record.pane))
+        })
     }
 
     /// Drop offers that can no longer be acted on: the session moved on by itself, or a newer
@@ -431,8 +435,10 @@ impl Overview {
         let mut nudges = std::mem::take(&mut self.nudges);
         nudges.retain(|nudge| {
             let record = self.store.records.get(&nudge.session);
-            record.is_some_and(|record| potty::nudge::Tracker::stands(nudge, record))
-                && self.session_owns_pane(&nudge.session)
+            record.is_some_and(|record| {
+                potty::nudge::Tracker::stands(nudge, record)
+                    && !self.session_replaced(&nudge.session, record)
+            })
         });
         self.nudges = nudges;
     }
@@ -960,11 +966,32 @@ impl Overview {
             && context
                 .sessions
                 .last()
-                .is_none_or(|r| self.item_of(r).is_none())
+                .is_none_or(|r| self.item_of(r).is_none() && !self.session_dock_overridden(r))
+    }
+
+    fn session_dock_overridden(&self, record: &potty::agent::Record) -> bool {
+        self.items.as_ref().is_some_and(|items| {
+            items
+                .undocked_sessions
+                .contains(&potty::items::Session::of(record))
+        })
+    }
+
+    fn dock_record(&self, key: &str) -> Option<&potty::agent::Record> {
+        self.store.records.get(key).or_else(|| {
+            let (owner, id) = self.context_refs.get(key)?;
+            self.snapshots.get(owner)?.contexts.get(id)?.sessions.last()
+        })
     }
 
     /// The session's own dock mark, which does not count while it belongs to a work item.
     fn docked_alone(&self, key: &str) -> bool {
+        if self
+            .dock_record(key)
+            .is_some_and(|record| self.session_dock_overridden(record))
+        {
+            return false;
+        }
         self.temporary_dock.contains(key)
             || self.context_refs.get(key).is_some_and(|(owner, id)| {
                 self.snapshots
@@ -1144,6 +1171,16 @@ impl Overview {
     /// Ask the owning host to dock or undock a session, or do it for this window only where
     /// that is not possible.
     fn request_dock(&mut self, key: &str, docked: bool) {
+        if docked
+            && let Some(record) = self.dock_record(key)
+            && self.session_dock_overridden(record)
+        {
+            self.actions.push(OverviewAction::Item(
+                potty::items::Edit::ClearSessionDockOverride {
+                    session: potty::items::Session::of(record),
+                },
+            ));
+        }
         let persistent = self.dock_context(key);
         if let Some((owner, id, context)) = persistent {
             self.pending_docks.insert(
@@ -1166,6 +1203,20 @@ impl Overview {
             self.temporary_dock.insert(key.into());
         } else {
             self.temporary_dock.remove(key);
+        }
+    }
+
+    /// Clear a session's own dock mark where that can be done now. The mark on its host covers
+    /// the saved context, so left there it would dock the pane's next conversation.
+    fn clear_dock_mark(&mut self, key: &str) {
+        self.temporary_dock.remove(key);
+        let clearable = self.dock_context(key).is_some_and(|(owner, id, context)| {
+            context.docked
+                && self.writable_owners.contains(&owner)
+                && !self.pending_docks.contains_key(&(owner, id))
+        });
+        if clearable {
+            self.request_dock(key, false);
         }
     }
 
@@ -2058,6 +2109,7 @@ impl Overview {
         live: &[&potty::agent::Record],
     ) -> (&'static str, egui::Color32) {
         use potty::agent::{State, WaitOn};
+        use potty::nudge::Outcome;
         let has = |state: State| live.iter().any(|r| r.state == state);
         let waits = |on: Option<WaitOn>| {
             live.iter()
@@ -2072,12 +2124,31 @@ impl Overview {
         } else {
             waiting_on(&observed)
         };
+        let offers = |outcome| {
+            live.iter().any(|record| {
+                self.nudges.iter().any(|nudge| {
+                    nudge.outcome == outcome
+                        && potty::nudge::Tracker::stands(nudge, record)
+                        && !self.session_replaced(&nudge.session, record)
+                })
+            })
+        };
+        // With several results to pass on, the worst one names them.
+        let offered = [
+            (Outcome::Failed, "CI failed", chrome_error()),
+            (Outcome::Canceled, "Pipeline canceled", chrome_warn()),
+            (Outcome::Passed, "Pipeline passed", chrome_warn()),
+        ]
+        .into_iter()
+        .find(|(outcome, ..)| !item.closed && offers(*outcome));
         if has(State::NeedsYou)
             || (!item.closed && item.open_todos() > 0)
             || waits(Some(WaitOn::User))
         {
             // Something only the user can do is open, whatever the agents are up to.
             ("Needs you", chrome_warn())
+        } else if let Some((_, label, color)) = offered {
+            (label, color)
         } else if has(State::Working) {
             ("Agent working", chrome_accent())
         } else if let Some(waiting) = waiting {
@@ -2253,11 +2324,17 @@ impl Overview {
                                 );
                                 let tell = format!("Tell {}", tool_name(record.tool));
                                 if ui
-                                    .small_button(tell)
+                                    .add_enabled(
+                                        self.session_owns_pane(&key),
+                                        egui::Button::new(tell).small(),
+                                    )
                                     .on_hover_text(format!(
                                         "Types this into the session's pane and presses Enter:\n{}",
                                         nudge.text()
                                     ))
+                                    .on_disabled_hover_text(
+                                        "Reconnect to this session before sending the pipeline result",
+                                    )
                                     .clicked()
                                 {
                                     answered = Some((nudge.clone(), true));
@@ -2499,9 +2576,10 @@ impl Overview {
             }
         })
         .on_hover_text("Move this session to another work item");
-        // Docked before it joined the item, it would otherwise drop straight into the dock.
-        if matches!(edit, Some(Edit::Detach { .. })) && self.docked_alone(key) {
-            self.request_dock(key, false);
+        // Detach also ignores older session dock marks in the local item store. It does not
+        // depend on a remote context update succeeding.
+        if matches!(edit, Some(Edit::Detach { .. })) {
+            self.clear_dock_mark(key);
         }
         if let Some(edit) = edit {
             self.actions.push(OverviewAction::Item(edit));
@@ -3630,6 +3708,224 @@ mod tests {
         .unwrap()
     }
 
+    /// An unanswered offer for a finished pipeline, with its actual tracker state retained.
+    fn finished_pipeline_overview(
+        docked: bool,
+    ) -> (Overview, potty::agent::Record, potty::nudge::Tracker) {
+        use potty::{
+            agent::{Declared, State, Wait, WaitOn},
+            items::{Branch, Item, Member, Session, Snapshot},
+            services::{BranchState, Pipeline, Update},
+        };
+        let mut overview = Overview::live();
+        let mut record = live_session("waiting", 1);
+        record.state = State::ResponseReady;
+        record.remote = "gitlab.example.com/group/app".into();
+        record.branch = "feature/review".into();
+        record.declared_at = record.prompt_at;
+        record.declared = Some(Declared {
+            waits: vec![Wait {
+                on: WaitOn::Pipeline,
+                target: "https://gitlab.example.com/group/app/-/pipelines/7".into(),
+                note: String::new(),
+            }],
+            ..Default::default()
+        });
+        let branch = Branch::of(&record).unwrap();
+        let state = BranchState {
+            pipeline: Some(Pipeline {
+                id: 7,
+                status: "success".into(),
+                url: "https://gitlab.example.com/group/app/-/pipelines/7".into(),
+            }),
+            ..Default::default()
+        };
+        let mut tracker = potty::nudge::Tracker::default();
+        let nudge = tracker.check(&record, &[(&branch, &state)]).unwrap();
+        let mut snapshot = Snapshot::default();
+        snapshot.items.insert(
+            "one".into(),
+            Item {
+                id: "one".into(),
+                name: "Pipeline work".into(),
+                members: vec![Member {
+                    id: Session::of(&record),
+                    title: String::new(),
+                }],
+                branches: vec![branch.clone()],
+                docked,
+                ..Default::default()
+            },
+        );
+        overview.set_items(Some(snapshot));
+        overview.locations.insert(record.key(), 1);
+        overview.store.merge(record.clone());
+        overview.observed(Update::Branch(branch, state));
+        overview.nudges.push(nudge);
+        (overview, record, tracker)
+    }
+
+    #[test]
+    fn unanswered_offers_survive_disconnects_but_not_replacement_or_new_prompts() {
+        let (mut overview, record, mut tracker) = finished_pipeline_overview(false);
+        overview.locations.clear();
+        overview.lapse_nudges();
+        assert_eq!(overview.nudges.len(), 1);
+        assert!(!overview.session_owns_pane(&record.key()));
+        overview.locations.insert(record.key(), 1);
+        overview.lapse_nudges();
+        assert!(overview.session_owns_pane(&record.key()));
+        assert_eq!(
+            overview.nudges.len(),
+            1,
+            "the original offer is available after reconnect"
+        );
+        let item = &overview.items.as_ref().unwrap().items["one"];
+        assert!(
+            tracker
+                .check(&record, &overview.observed_branches_for(item))
+                .is_none(),
+            "do not generate a duplicate offer"
+        );
+
+        // A successor invalidates the old wait even if neither has a current route.
+        overview.locations.clear();
+        let replacement = live_session("replacement", 1);
+        overview.store.merge(replacement);
+        overview.lapse_nudges();
+        assert!(overview.nudges.is_empty());
+
+        let (mut overview, mut record, _) = finished_pipeline_overview(false);
+        overview.locations.clear();
+        record.state = potty::agent::State::Working;
+        record.state_at += 1;
+        record.prompt_at = record.declared_at + 1;
+        overview.store.merge(record);
+        overview.lapse_nudges();
+        assert!(
+            overview.nudges.is_empty(),
+            "a real new prompt still clears the offer offline"
+        );
+    }
+
+    #[test]
+    fn docked_pipeline_offers_signal_that_the_user_can_act() {
+        let (mut overview, record, _) = finished_pipeline_overview(true);
+        let entry = overview.dock_entries().pop().unwrap();
+        assert_eq!(entry.item.unwrap().1, "Pipeline passed");
+        assert!(overview.is_docked(&record.key()));
+        // Restoring the item exposes the same pending action on its card.
+        let mut snapshot = overview.items.clone().unwrap();
+        snapshot.items.get_mut("one").unwrap().docked = false;
+        overview.set_items(Some(snapshot));
+        let item = &overview.items.as_ref().unwrap().items["one"];
+        assert_eq!(overview.ball(item, &[&record]).0, "Pipeline passed");
+        let mut approval = live_session("approval", 2);
+        approval.state = potty::agent::State::NeedsYou;
+        assert_eq!(overview.ball(item, &[&record, &approval]).0, "Needs you");
+        // The label never hides a failure, not even behind another session's success.
+        let offer = overview.nudges[0].clone();
+        for (outcome, label) in [
+            (potty::nudge::Outcome::Canceled, "Pipeline canceled"),
+            (potty::nudge::Outcome::Failed, "CI failed"),
+        ] {
+            overview.nudges.push(potty::nudge::Nudge {
+                outcome,
+                ..offer.clone()
+            });
+            let item = &overview.items.as_ref().unwrap().items["one"];
+            assert_eq!(overview.ball(item, &[&record]).0, label);
+        }
+        // Dismissed offers no longer ask the user to act.
+        overview.nudges.clear();
+        let item = &overview.items.as_ref().unwrap().items["one"];
+        assert_eq!(overview.ball(item, &[&record]).0, "Waiting on CI");
+    }
+
+    #[test]
+    fn offline_detachment_ignores_saved_and_temporary_session_docks() {
+        use potty::contexts::{Annotation, Context, Snapshot};
+        use potty::items::{Edit, Repository, Session};
+        let (mut overview, record, _) = finished_pipeline_overview(false);
+        let mut contexts = Snapshot::default();
+        let owner = contexts.owner.clone();
+        let mut saved = record.clone();
+        saved.origin = "history".into();
+        contexts.contexts.insert(
+            "old-dock".into(),
+            Context {
+                id: "old-dock".into(),
+                annotation: Annotation::default(),
+                docked: true,
+                edited: 1,
+                updated: 1,
+                sessions: vec![saved],
+            },
+        );
+        overview.receive_snapshot(contexts.clone());
+        overview
+            .context_refs
+            .insert(record.key(), (owner.clone(), "old-dock".into()));
+        assert!(overview.writable_owners.is_empty());
+        assert!(!overview.is_docked(&record.key()));
+        assert!(overview.docked_alone(&record.key()));
+
+        let dir = std::env::temp_dir().join(format!("potty-detach-test-{}", potty::agent::now()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("items.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(overview.items.as_ref().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let mut repo = Repository::open(path.clone()).unwrap();
+        repo.apply(&Edit::Detach {
+            session: Session::of(&record),
+        })
+        .unwrap();
+        overview.set_items(Some(repo.snapshot.clone()));
+        assert!(!overview.is_docked(&record.key()));
+        assert!(overview.dock_entries().is_empty());
+        assert!(
+            overview
+                .sorted_records()
+                .iter()
+                .any(|r| r.key() == record.key())
+        );
+        assert!(
+            overview.actions.is_empty(),
+            "No item requires no remote context update"
+        );
+
+        overview.temporary_dock.insert(record.key());
+        assert!(
+            !overview.is_docked(&record.key()),
+            "an older temporary mark is ignored too"
+        );
+        overview.temporary_dock.clear();
+        // Another window/restart sees the same override, even with the original host snapshot.
+        let mut restarted = Overview::live();
+        restarted.set_items(Some(Repository::open(path).unwrap().snapshot));
+        restarted.store.merge(record.clone());
+        restarted.receive_snapshot(contexts);
+        restarted
+            .context_refs
+            .insert(record.key(), (owner, "old-dock".into()));
+        assert!(restarted.dock_entries().is_empty());
+
+        // Explicit docking clears the override but leaves the session unassigned.
+        restarted.request_dock(&record.key(), true);
+        for action in std::mem::take(&mut restarted.actions) {
+            if let OverviewAction::Item(edit) = action {
+                repo.apply(&edit).unwrap();
+            }
+        }
+        restarted.set_items(Some(repo.snapshot.clone()));
+        assert!(restarted.is_docked(&record.key()));
+        assert!(repo.snapshot.detached.contains(&Session::of(&record)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_replacement_conversation_owns_the_pane_even_after_it_ends() {
         use potty::agent::{Lineage, Parent, State};
@@ -4170,9 +4466,37 @@ mod tests {
         overview.receive_snapshot(contexts);
         overview
             .context_refs
-            .insert(a.clone(), (owner, "work".into()));
+            .insert(a.clone(), (owner.clone(), "work".into()));
         assert!(!overview.is_docked(&a) && overview.docked_alone(&a));
         assert!(overview.dock_entries().is_empty());
+        // Taking it out of the item clears the mark on its host too, if the host can be
+        // reached: the mark would also dock the next conversation in that pane.
+        overview.expanded = Some(a.clone());
+        for reachable in [false, true] {
+            if reachable {
+                overview.writable_owners.insert(owner.clone());
+            }
+            let output = shown(&mut overview);
+            click(&mut overview, text(&output, "Item").unwrap().center());
+            let output = shown(&mut overview);
+            overview.actions.clear();
+            click(&mut overview, text(&output, "No item").unwrap().center());
+            let actions = std::mem::take(&mut overview.actions);
+            let detached =
+                |a: &OverviewAction| matches!(a, OverviewAction::Item(Edit::Detach { .. }));
+            let undocked = |a: &OverviewAction| {
+                matches!(
+                    a,
+                    OverviewAction::EditContext(potty::contexts::Message::Dock {
+                        docked: false,
+                        ..
+                    })
+                )
+            };
+            assert!(actions.iter().any(detached));
+            assert_eq!(actions.iter().any(undocked), reachable);
+            assert!(overview.context_error.is_none());
+        }
         // Without work items the mark counts as it always did.
         overview.set_items(None);
         assert!(overview.is_docked(&a));
@@ -4979,6 +5303,14 @@ mod tests {
         assert!(find(&mut overview, "Pipeline #48211 passed").is_some());
         // Showing the offer sends nothing; each button asks the window for one thing.
         assert!(overview.actions.is_empty());
+        overview.locations.clear();
+        click(&mut overview, "Tell Claude");
+        assert!(
+            overview.actions.is_empty(),
+            "an offline offer cannot be consumed by clicking Tell"
+        );
+        assert_eq!(overview.nudges.len(), 1);
+        overview.locations.insert(nudge.session.clone(), 1);
         click(&mut overview, "Tell Claude");
         assert!(matches!(
             overview.actions.pop(),

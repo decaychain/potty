@@ -62,11 +62,13 @@ At the top right the card says who has to act next. It is the first of these tha
 
 1. **Needs you**: a session asks for approval, the item has an open to-do, or an idle session
    declared that it waits on you.
-2. **Agent working**.
-3. What [GitLab shows](#observed-state): CI failed, Waiting on CI, and so on.
-4. What idle sessions [declared](#what-agents-declare) they wait for: **Waiting on CI**,
+2. **CI failed**, **Pipeline canceled** or **Pipeline passed**: that result is ready for you to
+   pass to an agent. With several, the worst is named.
+3. **Agent working**.
+4. What [GitLab shows](#observed-state): CI failed, Waiting on CI, and so on.
+5. What idle sessions [declared](#what-agents-declare) they wait for: **Waiting on CI**,
    **Waiting on reviewer**, or **Waiting**.
-5. The sessions' own state: **Response ready**, **Idle**, or **No live session**.
+6. The sessions' own state: **Response ready**, **Idle**, or **No live session**.
 
 Below the stage line the card lists, when there are any: merge requests and pipelines, lines
 such as `Claude waits on a pipeline: e2e suite`, and a **For you** checklist. Open to-dos are
@@ -99,9 +101,15 @@ across restarts. To-dos, nudge offers and merge request lines are not shown in t
 their effect on the label. Closing an item takes it out of the dock. The state is stored with
 the item, so all your local windows share it.
 
+A pending **Tell Claude** or **Tell Codex** offer changes the dock label to the pipeline's result.
+Restore the item to pass on or dismiss the pipeline result.
+
 A session you docked before it joined an item, for example because its agent then created a
 feature branch, is listed under the new item. Taking a session out of its item with **No item**
-returns it to the list, not to the dock.
+returns it to the list, not to the dock. That choice is remembered locally, including across
+restarts, and needs no connection to a remote host. Its older session dock marks are ignored
+until you explicitly dock it again. If its host can be reached, the mark is also cleared there;
+otherwise it remains and still applies to a later conversation in the same pane.
 
 ### Stages
 
@@ -194,6 +202,8 @@ A nudge is typed into a terminal, so the rules for sending one are narrow:
   or pane blocks the older one, and withdraws an offer already shown, even if the older session never reported an end. Ownership
   and the standing wait are checked again before the delayed Enter is pressed.
 - Only while the wait stands: once you prompt the session, or it reports again, the offer lapses.
+- Disconnecting keeps an unanswered offer. **Tell** is disabled while its pane is unavailable
+  and works again after reconnecting; a newer conversation taking over still withdraws it.
 - At most once per declared wait.
 - For a local session, only if the agent's process is still running (Linux), so that a pane
   whose agent has exited to a shell is left alone. This cannot be checked for remote sessions.

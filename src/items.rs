@@ -320,6 +320,10 @@ pub struct Snapshot {
     /// Sessions the user took out of every item. The automatic rules leave them alone.
     #[serde(default)]
     pub detached: Vec<Session>,
+    /// Detached sessions whose older, per-session dock marks should be ignored. Cleared when
+    /// the user explicitly docks the session again, without changing its detached membership.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undocked_sessions: Vec<Session>,
 }
 
 impl Default for Snapshot {
@@ -328,6 +332,7 @@ impl Default for Snapshot {
             version: 1,
             items: BTreeMap::new(),
             detached: Vec::new(),
+            undocked_sessions: Vec::new(),
         }
     }
 }
@@ -355,6 +360,11 @@ impl Snapshot {
                 .all(|(id, item)| id == &item.id && item.valid())
             && self.detached.len() <= MAX_DETACHED
             && self.detached.iter().all(Session::valid)
+            && self.undocked_sessions.len() <= MAX_DETACHED
+            && self
+                .undocked_sessions
+                .iter()
+                .all(|s| self.detached.contains(s))
     }
     pub fn item_of(&self, session: &Session) -> Option<&Item> {
         self.items.values().find(|item| item.has(session))
@@ -505,6 +515,7 @@ impl Snapshot {
 
     fn remove_member(&mut self, session: &Session) -> Option<Member> {
         self.detached.retain(|s| s != session);
+        self.undocked_sessions.retain(|s| s != session);
         self.items.values_mut().find_map(|item| {
             let at = item.members.iter().position(|m| &m.id == session)?;
             Some(item.members.remove(at))
@@ -527,6 +538,10 @@ pub enum Edit {
     },
     /// Take a session out of its item and keep the automatic rules from putting it back.
     Detach {
+        session: Session,
+    },
+    /// The user explicitly docks a detached session again, so its own dock mark counts.
+    ClearSessionDockOverride {
         session: Session,
     },
     Rename {
@@ -730,8 +745,15 @@ impl Repository {
                 Edit::Detach { session } => {
                     snapshot.remove_member(session);
                     snapshot.detached.push(session.clone());
+                    snapshot.undocked_sessions.push(session.clone());
                     let extra = snapshot.detached.len().saturating_sub(MAX_DETACHED);
                     snapshot.detached.drain(..extra);
+                    snapshot
+                        .undocked_sessions
+                        .retain(|s| snapshot.detached.contains(s));
+                }
+                Edit::ClearSessionDockOverride { session } => {
+                    snapshot.undocked_sessions.retain(|s| s != session);
                 }
                 Edit::Rename { id, name } => {
                     let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
@@ -1396,6 +1418,59 @@ mod tests {
             dock(&mut repo, true);
             assert!(!only(&repo).docked);
         }
+    }
+
+    #[test]
+    fn detaching_persists_an_undock_until_the_user_docks_again() {
+        let temp = Temp::new();
+        let mut repo = temp.repo();
+        let record = session("a", "remote", "feature/review");
+        let session = Session::of(&record);
+        repo.observe(&record).unwrap();
+        repo.apply(&Edit::Detach {
+            session: session.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            repo.snapshot.undocked_sessions.as_slice(),
+            std::slice::from_ref(&session)
+        );
+        assert!(repo.snapshot.item_of(&session).is_none());
+
+        let mut reopened = temp.repo();
+        assert_eq!(reopened.snapshot, repo.snapshot);
+        assert!(!reopened.observe(&record).unwrap());
+        reopened
+            .apply(&Edit::ClearSessionDockOverride {
+                session: session.clone(),
+            })
+            .unwrap();
+        assert!(reopened.snapshot.undocked_sessions.is_empty());
+        assert!(reopened.snapshot.detached.contains(&session));
+        assert!(
+            !reopened.observe(&record).unwrap(),
+            "docking does not reassign the session"
+        );
+
+        reopened
+            .apply(&Edit::Detach {
+                session: session.clone(),
+            })
+            .unwrap();
+        reopened
+            .apply(&Edit::Assign {
+                session,
+                title: String::new(),
+                item: None,
+            })
+            .unwrap();
+        assert!(reopened.snapshot.undocked_sessions.is_empty());
+        assert!(reopened.snapshot.detached.is_empty());
+
+        // Stores written before the override field remain readable.
+        let legacy: Snapshot =
+            serde_json::from_str(r#"{"version":1,"items":{},"detached":[]}"#).unwrap();
+        assert!(legacy.valid() && legacy.undocked_sessions.is_empty());
     }
 
     #[test]
