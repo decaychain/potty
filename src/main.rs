@@ -110,6 +110,8 @@ enum UserEvent {
     ClipboardLoad(PaneId, std::sync::Arc<dyn Fn(&str) -> String + Send + Sync>),
     /// Terminal query response (cursor position, device attributes, …) bound for the pane.
     PtyWrite(PaneId, String),
+    /// Recheck that the idle conversation still owns the pane before submitting its nudge.
+    NudgeEnter(PaneId, potty::nudge::Nudge),
     /// The pane's program set its window title (OSC 0/2).
     Title(PaneId, String),
     /// The pane's program reset its title to the default.
@@ -5326,7 +5328,7 @@ impl App {
             .store
             .records
             .values()
-            .filter(|r| r.visible() && r.state != potty::agent::State::Ended)
+            .filter(|r| r.listed() && r.state != potty::agent::State::Ended)
             .map(potty::items::Session::of)
             .collect();
         let mut targets = Vec::new();
@@ -5365,11 +5367,14 @@ impl App {
         };
         let mut found = Vec::new();
         for record in self.overview.store.records.values() {
+            if !self.overview.session_owns_pane(&record.key()) {
+                continue;
+            }
             let session = potty::items::Session::of(record);
             let Some(item) = repo.snapshot.item_of(&session) else {
                 continue;
             };
-            let branches = self.overview.observed_for(item);
+            let branches = self.overview.observed_branches_for(item);
             found.extend(self.nudges.check(record, &branches));
         }
         self.nudges.retain(self.overview.store.records.values());
@@ -5395,8 +5400,13 @@ impl App {
     /// The pane to type a nudge into, if it is still safe to: the wait stands, the pane is
     /// open, and, where it can be checked, the agent's process is still alive.
     fn nudge_pane(&self, nudge: &potty::nudge::Nudge) -> Option<PaneId> {
+        if !self.config.work_items || self.config.nudge_mode().is_none() {
+            return None;
+        }
         let record = self.overview.store.records.get(&nudge.session)?;
-        if !potty::nudge::Tracker::stands(nudge, record) {
+        if !potty::nudge::Tracker::stands(nudge, record)
+            || !self.overview.session_owns_pane(&nudge.session)
+        {
             return None;
         }
         let pane = *self.overview.locations.get(&nudge.session)?;
@@ -5422,9 +5432,10 @@ impl App {
         // An agent's prompt takes text and Enter arriving together as a paste, so Enter is
         // pressed separately, a moment later.
         let proxy = self.proxy.clone();
+        let nudge = nudge.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(250));
-            let _ = proxy.send_event(UserEvent::PtyWrite(pane, "\r".into()));
+            let _ = proxy.send_event(UserEvent::NudgeEnter(pane, nudge));
         });
     }
 
@@ -6171,7 +6182,6 @@ impl App {
             .flat_map(|c| c.routes.values().copied())
             .collect();
         let mut share_ui = self.share_ui();
-        let auth_inputs = &mut self.auth_inputs;
         self.overview_remote
             .retain(|key, _| self.overview.store.records.contains_key(key));
         self.overview.locations.clear();
@@ -6227,6 +6237,10 @@ impl App {
                 self.overview.locations.insert(key.clone(), pane);
             }
         }
+        // A newly attached session had no location when its replayed record arrived. Check
+        // after routing is rebuilt, so a finished pipeline is not lost during reconnection.
+        self.check_nudges();
+        let auth_inputs = &mut self.auth_inputs;
         let mut connect_progress_active = false;
         let connect_host = &mut self.connect_host;
         let connect_name = &mut self.connect_name;
@@ -6998,6 +7012,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             // Terminal query response (DSR, DA, cursor position, …).
             UserEvent::PtyWrite(pane, text) => self.write_pty(pane, text.as_bytes()),
+            UserEvent::NudgeEnter(pane, nudge) => {
+                if self.nudge_pane(&nudge) == Some(pane) {
+                    self.write_pty(pane, b"\r");
+                }
+            }
             // The pane's program set / reset its title — redraw to refresh tab + window title.
             UserEvent::Title(pane, title) => {
                 if let Some(t) = self.terms.get_mut(&pane) {

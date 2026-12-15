@@ -176,6 +176,11 @@ Prompt excerpts, including the expanded stale-briefing prompt, are limited to fo
 
 ### Sub-agents
 
+Sessions with no prompt, response, briefing or structured declaration are suppressed from the
+live overview and sub-agent counts. Their lifecycle records are kept for parent detection.
+They appear once content arrives; approval requests remain visible even without an excerpt.
+An empty lifecycle record alone does not create a work item.
+
 A session started by another agent is listed directly under it, indented, and labelled
 **Sub-agent** in its location line. The parent row shows **Sub-agents: N (M working)** for those
 that have not ended. This covers an agent CLI launched from another agent's tool call (Claude

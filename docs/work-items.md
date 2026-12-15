@@ -18,6 +18,8 @@ gains an **Items** view that lists live sessions under their items. It builds on
 - To-dos for you: things only you can do, such as testing a build by hand.
 - A stage: Planned, In progress, In review, Verifying or Done.
 
+Briefing titles are stored on one line, with whitespace collapsed.
+
 A ticket is an attribute of an item, not its identity. An item can have no ticket or several.
 
 ## How sessions join items
@@ -120,8 +122,9 @@ shows them as such.
 - **`todos`** are things only you can do. Each becomes a to-do on the session's item and stays
   there after the session is gone. Only you tick one off or remove it. An agent repeating a
   to-do adds nothing, even after you ticked it off, and an agent leaving one out does not
-  withdraw it: a forgetful agent must not lose it for you. A session with no item shows its
-  to-dos in its own details instead.
+  withdraw it: a forgetful agent must not lose it for you. Removed to-dos are also remembered,
+  so repeated reports cannot restore them; **Add to-do** can restore one deliberately.
+  A session with no item shows its to-dos in its own details instead.
 - **`tickets`** are the issue keys the work is for. They are added to the session's item and
   can place a session that no branch places (rule 4 above). Only strings that look like an
   issue key are taken.
@@ -167,6 +170,9 @@ A nudge is typed into a terminal, so the rules for sending one are narrow:
 - Only a session that has finished its turn. Not one that is working, and not one asking for
   approval, where the text would answer the dialog.
 - Only a session that is not a sub-agent, since a sub-agent shares its parent's pane.
+- Only while that conversation still owns the pane. A newer conversation in the same process
+  or pane blocks the older one, even if the older session never reported an end. Ownership
+  and the standing wait are checked again before the delayed Enter is pressed.
 - Only while the wait stands: once you prompt the session, or it reports again, the offer lapses.
 - At most once per declared wait.
 - For a local session, only if the agent's process is still running (Linux), so that a pane
@@ -177,7 +183,9 @@ A nudge is typed into a terminal, so the rules for sending one are narrow:
 Which pipeline is "the awaited one":
 
 - If the agent gave the pipeline's address in the wait's `target`, that pipeline, or a newer one
-  that replaced it. This works even when it finished before Potty first looked.
+  that replaced it on the same repository and branch. Until the named pipeline has been seen,
+  only the reporting session's branch can supply a replacement. A larger pipeline number on
+  another branch or host does not count. This works even when it finished before Potty first looked.
 - Otherwise, the item's single current pipeline, and only once Potty has seen it running or
   seen it replace an earlier one after the wait was declared. A pipeline that was already
   finished when the wait was first noticed may be the one from before the push, so it is not
@@ -283,7 +291,8 @@ window's changes when the panel opens or a view is selected, and every write bui
 newest stored state.
 
 The file holds item names, ticket keys, repository identities, branch names, to-do texts, and
-for each member the host, agent, session ID and last briefing title. Up to 512 items are kept; beyond that the
+for each member the host, agent, session ID and last briefing title. Each item also remembers up
+to 256 removed to-do texts. Up to 512 items are kept; beyond that the
 longest-untouched closed item is dropped first. An unreadable or invalid file is reported in the
 panel and never overwritten.
 

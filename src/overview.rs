@@ -385,6 +385,40 @@ impl Overview {
             .collect()
     }
 
+    pub fn observed_branches_for<'a>(
+        &'a self,
+        item: &'a potty::items::Item,
+    ) -> Vec<(&'a potty::items::Branch, &'a potty::services::BranchState)> {
+        item.branches
+            .iter()
+            .filter_map(|branch| Some((branch, self.observed_branches.get(branch)?)))
+            .collect()
+    }
+
+    /// An old conversation can share both the process and pane with its successor. Use hook
+    /// state, not briefing times, to decide who owns input. Keep ended successors in this
+    /// comparison so their exit cannot give an old idle conversation the pane back.
+    pub fn session_owns_pane(&self, key: &str) -> bool {
+        let Some(record) = self.store.records.get(key) else {
+            return false;
+        };
+        let Some(pane) = self.locations.get(key) else {
+            return false;
+        };
+        record.parent.is_none()
+            && !record.parent_pending()
+            && !self.store.records.iter().any(|(other_key, other)| {
+                other_key != key
+                    && other.parent.is_none()
+                    && other.state_at >= record.state_at
+                    && (self.locations.get(other_key) == Some(pane)
+                        || (other.origin == record.origin
+                            && other.host == record.host
+                            && record.pane.is_some()
+                            && other.pane == record.pane))
+            })
+    }
+
     /// Take in what the background watcher fetched.
     pub fn observed(&mut self, update: potty::services::Update) {
         use potty::services::Update;
@@ -505,7 +539,7 @@ impl Overview {
         self.store
             .records
             .values()
-            .filter(|r| r.visible() && r.state != potty::agent::State::Ended)
+            .filter(|r| r.listed() && r.state != potty::agent::State::Ended)
             .filter_map(|r| self.locations.get(&r.key()).copied())
             .collect()
     }
@@ -522,7 +556,7 @@ impl Overview {
                         .values()
                         .any(|s| s.contexts.values().any(|c| c.annotation.kept || c.docked))
                         || self.store.records.values().any(|record| {
-                            record.visible()
+                            record.listed()
                                 && (record.state != potty::agent::State::Ended
                                     || self.temporary_dock.contains(&record.key()))
                         })
@@ -912,7 +946,7 @@ impl Overview {
         let mut entries = Vec::new();
         let mut represented = std::collections::HashSet::new();
         for (key, record) in &self.store.records {
-            if !record.visible() || !self.is_docked(key) {
+            if !record.listed() || !self.is_docked(key) {
                 continue;
             }
             let context = self.context_refs.get(key).and_then(|(owner, id)| {
@@ -1716,7 +1750,7 @@ impl Overview {
         let subagents = self
             .store
             .children(&key)
-            .filter(|c| c.visible() && c.state != State::Ended)
+            .filter(|c| c.listed() && c.state != State::Ended)
             .fold((0, 0), |(all, busy), c| {
                 let busy = busy + usize::from(matches!(c.state, State::Working | State::NeedsYou));
                 (all + 1, busy)
@@ -2323,7 +2357,7 @@ impl Overview {
     }
 
     fn matches_live(&self, record: &potty::agent::Record, filter: Filter) -> bool {
-        record.visible()
+        record.listed()
             && (self.show_ended || record.state != potty::agent::State::Ended)
             && live_matches(record.state, filter)
     }
@@ -3445,6 +3479,174 @@ mod tests {
             Some(pane),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_replacement_conversation_owns_the_pane_even_after_it_ends() {
+        use potty::agent::{Lineage, Parent, State};
+        let mut overview = Overview::live();
+        let mut old = live_session("old", 1);
+        old.state = State::ResponseReady;
+        old.lineage = Lineage {
+            pids: vec![100],
+            at: 1,
+            settled: true,
+        };
+        old.parent_at = 1;
+        let old_key = old.key();
+        overview.locations.insert(old_key.clone(), 1);
+        overview.store.merge(old.clone());
+        assert!(overview.session_owns_pane(&old_key));
+
+        // A genuine child shares the process/pane but does not replace the input owner.
+        let mut child = live_session("child", 1);
+        child.parent = Some(Parent {
+            tool: old.tool,
+            session: old.session.clone(),
+        });
+        child.parent_at = 1;
+        overview.locations.insert(child.key(), 1);
+        overview.store.merge(child);
+        assert!(overview.session_owns_pane(&old_key));
+
+        let mut replacement = live_session("replacement", 1);
+        replacement.lineage = Lineage {
+            pids: vec![100],
+            at: 2,
+            settled: true,
+        };
+        replacement.parent_at = 2;
+        let replacement_key = replacement.key();
+        overview.locations.insert(replacement_key.clone(), 1);
+        for state in [
+            State::Unknown,
+            State::Working,
+            State::NeedsYou,
+            State::ResponseReady,
+            State::Ended,
+        ] {
+            replacement.state = state;
+            replacement.state_at += 1;
+            overview.store.merge(replacement.clone());
+            assert!(!overview.session_owns_pane(&old_key), "{state:?}");
+            assert!(overview.session_owns_pane(&replacement_key));
+        }
+        overview.locations.remove(&replacement_key);
+        assert!(
+            !overview.session_owns_pane(&old_key),
+            "an ended successor cannot return input to the old conversation"
+        );
+        // A late briefing has no power to reclaim terminal input.
+        let record = overview.store.records.get_mut(&old_key).unwrap();
+        record.briefing_at = replacement.state_at + 100;
+        assert!(!overview.session_owns_pane(&old_key));
+
+        // Scope original pane IDs to their transport; resolve live IDs across transports.
+        overview.store.records.remove(&replacement_key);
+        replacement.origin = "another-transport".into();
+        replacement.state = State::Working;
+        let replacement_key = replacement.key();
+        overview.store.merge(replacement);
+        overview.locations.insert(replacement_key.clone(), 2);
+        assert!(overview.session_owns_pane(&old_key));
+        overview.locations.insert(replacement_key, 1);
+        assert!(!overview.session_owns_pane(&old_key));
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn lifecycle_only_rows_are_suppressed_but_their_records_are_retained() {
+        use potty::agent::{Parent, State};
+        use potty::items::{Item, Member, Session, Snapshot};
+        let mut overview = Overview::live();
+        let root = live_session("root", 1);
+        let mut ghost = live_session("ghost", 1);
+        ghost.tool = potty::notify::Tool::Codex;
+        ghost.prompt.clear();
+        ghost.parent = Some(Parent {
+            tool: root.tool,
+            session: root.session.clone(),
+        });
+        ghost.parent_at = 1;
+        let ghost_key = ghost.key();
+        overview.locations.insert(ghost_key.clone(), 1);
+        overview.store.merge(ghost.clone());
+        assert!(!overview.button_visible());
+        overview.open = true;
+        assert!(overview.represented_panes().is_empty());
+        let item = Item {
+            id: "one".into(),
+            members: vec![Member {
+                id: Session::of(&root),
+                title: "Review changes".into(),
+            }],
+            ..Default::default()
+        };
+        let mut snapshot = Snapshot::default();
+        snapshot.items.insert(item.id.clone(), item);
+        overview.set_items(Some(snapshot));
+        overview.locations.insert(root.key(), 1);
+        overview.store.merge(root);
+        let ctx = egui::Context::default();
+        crate::apply_chrome_style(&ctx, 13.0);
+        let texts = |overview: &mut Overview| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    overview.show(ctx);
+                },
+            )
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        for state in [
+            State::Unknown,
+            State::Working,
+            State::ResponseReady,
+            State::Ended,
+        ] {
+            ghost.state = state;
+            ghost.state_at += 1;
+            overview.store.merge(ghost.clone());
+            assert_eq!(overview.sorted_records().len(), 1);
+            texts(&mut overview);
+            let shown = texts(&mut overview);
+            assert!(
+                !shown
+                    .iter()
+                    .any(|t| t.contains("Codex") || t.starts_with("Sub-agents:")),
+                "{shown:?}"
+            );
+            assert_eq!(overview.store.records.len(), 2);
+        }
+        // Actual work appears as soon as its excerpt arrives.
+        ghost.state = State::Working;
+        ghost.state_at += 1;
+        ghost.prompt = "Check pipeline".into();
+        ghost.prompt_at = ghost.state_at;
+        overview.store.merge(ghost.clone());
+        assert_eq!(overview.sorted_records().len(), 2);
+        let shown = texts(&mut overview);
+        assert!(shown.iter().any(|t| t == "Check pipeline"));
+        assert!(shown.iter().any(|t| t.starts_with("Sub-agents: 1")));
+        // An approval is useful information even if no prompt excerpt was supplied.
+        ghost.prompt.clear();
+        ghost.state = State::NeedsYou;
+        ghost.state_at += 1;
+        ghost.prompt_at = ghost.state_at;
+        overview.store.merge(ghost);
+        assert_eq!(overview.sorted_records().len(), 2);
     }
 
     #[test]
@@ -4666,6 +4868,7 @@ mod tests {
         )
         .unwrap();
         overview.filter = Filter::NeedsYou;
+        record.prompt = "Review the changes".into();
         for state in [
             State::Unknown,
             State::Working,
@@ -4909,7 +5112,7 @@ mod tests {
             assert_eq!(overview.expanded.as_deref(), Some(key.as_str()));
         }
         click(&ctx, &mut overview, "Dismiss");
-        assert!(matches!(overview.actions.pop(), Some(OverviewAction::Dismiss(r)) if !r.visible()));
+        assert!(matches!(overview.actions.pop(), Some(OverviewAction::Dismiss(r)) if !r.listed()));
         assert!(
             overview.actions.is_empty(),
             "dismiss must not also activate the item"

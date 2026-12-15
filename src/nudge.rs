@@ -6,6 +6,7 @@
 //! for a pipeline that is known to be the awaited one. The text is fixed words and numbers:
 //! nothing from a branch name, title or address is ever typed.
 use crate::agent::{Record, State, Wait, WaitOn};
+use crate::items::Branch;
 use crate::services::{BranchState, Phase};
 use std::collections::BTreeMap;
 
@@ -60,6 +61,8 @@ impl Nudge {
 /// What has been seen of one declared wait since it was first noticed.
 #[derive(Default)]
 struct Watch {
+    /// Once the named pipeline is seen, only this branch can supply its replacement.
+    branch: Option<Branch>,
     /// The pipeline that was current when the wait was first noticed. It may be the one before
     /// the awaited one, so finding it finished proves nothing.
     first: Option<u64>,
@@ -74,20 +77,32 @@ pub struct Tracker {
     waits: BTreeMap<(String, u64), Watch>,
 }
 
-/// The pipeline number at the end of an address such as `…/-/pipelines/48211`.
-fn target_id(wait: &Wait) -> Option<u64> {
-    let (_, id) = wait
+/// The repository and pipeline number in an HTTPS pipeline address.
+fn target(wait: &Wait) -> Option<(String, u64)> {
+    let (project, id) = wait
         .target
         .trim_end_matches('/')
-        .rsplit_once("/pipelines/")?;
-    id.parse().ok()
+        .rsplit_once("/-/pipelines/")?;
+    let project = project.strip_prefix("https://")?;
+    let (host, path) = project.split_once('/')?;
+    if host.is_empty() || path.is_empty() {
+        return None;
+    }
+    Some((
+        format!("{}/{path}", host.to_ascii_lowercase()),
+        id.parse().ok()?,
+    ))
 }
 
 impl Tracker {
     /// Look at a session and what is observed for its work item's branches. Returns a nudge the
     /// first time its declared pipeline wait is known to be over; call again whenever the
     /// record or the observations change.
-    pub fn check(&mut self, record: &Record, branches: &[&BranchState]) -> Option<Nudge> {
+    pub fn check(
+        &mut self,
+        record: &Record,
+        branches: &[(&Branch, &BranchState)],
+    ) -> Option<Nudge> {
         // A sub-agent shares its parent's pane: typing there would address the parent. A
         // session asking for approval has a dialog open that the text would answer.
         if record.parent.is_some()
@@ -105,24 +120,44 @@ impl Tracker {
         if watch.done {
             return None;
         }
-        let current = branches.iter().flat_map(|branch| {
+        let current = branches.iter().flat_map(|(identity, branch)| {
             let open = branch.merge_requests.iter().filter(|mr| mr.open());
-            open.filter_map(|mr| Some((mr.pipeline.as_ref()?, Some(mr.iid))))
-                .chain(branch.pipeline.as_ref().map(|p| (p, None)))
+            open.filter_map(|mr| Some((*identity, mr.pipeline.as_ref()?, Some(mr.iid))))
+                .chain(branch.pipeline.as_ref().map(|p| (*identity, p, None)))
         });
-        let (pipeline, merge_request) = match target_id(wait) {
-            // The agent named it: that one, or a newer one that has replaced it.
-            Some(id) => current
-                .filter(|(p, _)| p.id >= id)
-                .min_by_key(|(p, _)| p.id)?,
+        let (_, pipeline, merge_request) = match target(wait) {
+            Some((repo, id)) => {
+                let current: Vec<_> = current
+                    .filter(|(branch, _, _)| branch.repo == repo)
+                    .collect();
+                if let Some(exact) = current.iter().find(|(_, p, _)| p.id == id) {
+                    watch.branch = Some(exact.0.clone());
+                    *exact
+                } else {
+                    // A larger ID on another branch (or host) does not replace this pipeline.
+                    // Before seeing the named one, only the reporting session's branch is known.
+                    let branch = match &watch.branch {
+                        Some(branch) => branch.clone(),
+                        None => {
+                            let branch = Branch::of(record).filter(|b| b.repo == repo)?;
+                            watch.branch = Some(branch.clone());
+                            branch
+                        }
+                    };
+                    current
+                        .into_iter()
+                        .filter(|(candidate, p, _)| **candidate == branch && p.id > id)
+                        .min_by_key(|(_, p, _)| p.id)?
+                }
+            }
             None => {
                 // Unnamed: only unambiguous if the item has a single current pipeline.
                 let mut current = current;
                 let (only, None) = (current.next()?, current.next()) else {
                     return None;
                 };
-                let first = *watch.first.get_or_insert(only.0.id);
-                watch.armed |= only.0.id != first || only.0.phase() == Phase::Active;
+                let first = *watch.first.get_or_insert(only.1.id);
+                watch.armed |= only.1.id != first || only.1.phase() == Phase::Active;
                 if !watch.armed {
                     return None;
                 }
@@ -152,6 +187,7 @@ impl Tracker {
             && record.declared_at == nudge.declared_at
             && record.state == State::ResponseReady
             && record.parent.is_none()
+            && !record.parent_pending()
             && record
                 .standing_waits()
                 .iter()
@@ -174,6 +210,17 @@ mod tests {
     use crate::agent::Declared;
     use crate::notify::Tool;
     use crate::services::{MergeRequest, Pipeline};
+
+    fn identity() -> Branch {
+        Branch {
+            repo: "gitlab.example.com/group/app".into(),
+            branch: "feature/work".into(),
+        }
+    }
+    fn observed<'a>(states: &[&'a BranchState]) -> Vec<(&'static Branch, &'a BranchState)> {
+        static BRANCH: std::sync::LazyLock<Branch> = std::sync::LazyLock::new(identity);
+        states.iter().map(|state| (&*BRANCH, *state)).collect()
+    }
 
     fn pipeline(id: u64, status: &str) -> Pipeline {
         Pipeline {
@@ -209,6 +256,8 @@ mod tests {
         let payload = serde_json::json!({"hook_event_name":"Stop", "session_id":"a"});
         let mut record =
             crate::agent::hook(Tool::Claude, &payload, "o".into(), "h".into(), Some(1)).unwrap();
+        record.remote = identity().repo;
+        record.branch = identity().branch;
         record.declared = Some(Declared {
             waits: vec![Wait {
                 on: WaitOn::Pipeline,
@@ -228,13 +277,16 @@ mod tests {
         let record = waiting(ADDRESS);
         // Not while it runs, and not for the pipeline before it, however it ended.
         assert_eq!(
-            tracker.check(&record, &[&with_merge_request(48211, "running")]),
+            tracker.check(&record, &observed(&[&with_merge_request(48211, "running")])),
             None
         );
-        assert_eq!(tracker.check(&record, &[&branch(48000, "success")]), None);
-        assert_eq!(tracker.check(&record, &[]), None);
+        assert_eq!(
+            tracker.check(&record, &observed(&[&branch(48000, "success")])),
+            None
+        );
+        assert_eq!(tracker.check(&record, &observed(&[])), None);
         let nudge = tracker
-            .check(&record, &[&with_merge_request(48211, "failed")])
+            .check(&record, &observed(&[&with_merge_request(48211, "failed")]))
             .unwrap();
         assert_eq!(
             (nudge.pipeline, nudge.merge_request, nudge.outcome),
@@ -248,14 +300,14 @@ mod tests {
         assert!(Tracker::stands(&nudge, &record));
         // Once per wait, however often the same state is seen again.
         assert_eq!(
-            tracker.check(&record, &[&with_merge_request(48211, "failed")]),
+            tracker.check(&record, &observed(&[&with_merge_request(48211, "failed")])),
             None
         );
 
         // It finished before the first look: the address is proof enough.
         let mut tracker = Tracker::default();
         let done = tracker
-            .check(&record, &[&branch(48211, "success")])
+            .check(&record, &observed(&[&branch(48211, "success")]))
             .unwrap();
         assert_eq!((done.merge_request, done.outcome), (None, Outcome::Passed));
         // A newer pipeline replaced the named one: its result is the one that matters.
@@ -263,7 +315,7 @@ mod tests {
         let newer = tracker
             .check(
                 &record,
-                &[&branch(48000, "success"), &branch(48300, "canceled")],
+                &observed(&[&branch(48000, "success"), &branch(48300, "canceled")]),
             )
             .unwrap();
         assert_eq!((newer.pipeline, newer.outcome), (48300, Outcome::Canceled));
@@ -271,7 +323,7 @@ mod tests {
         let mut tracker = Tracker::default();
         for status in ["manual", "skipped", "pending", "created"] {
             assert_eq!(
-                tracker.check(&record, &[&branch(48211, status)]),
+                tracker.check(&record, &observed(&[&branch(48211, status)])),
                 None,
                 "{status}"
             );
@@ -283,11 +335,22 @@ mod tests {
         let record = waiting("");
         // Finished at first sight: it may be the pipeline from before the push.
         let mut tracker = Tracker::default();
-        assert_eq!(tracker.check(&record, &[&branch(7, "success")]), None);
-        assert_eq!(tracker.check(&record, &[&branch(7, "success")]), None);
+        assert_eq!(
+            tracker.check(&record, &observed(&[&branch(7, "success")])),
+            None
+        );
+        assert_eq!(
+            tracker.check(&record, &observed(&[&branch(7, "success")])),
+            None
+        );
         // Then a new one appears and runs, and later finishes.
-        assert_eq!(tracker.check(&record, &[&branch(8, "running")]), None);
-        let nudge = tracker.check(&record, &[&branch(8, "success")]).unwrap();
+        assert_eq!(
+            tracker.check(&record, &observed(&[&branch(8, "running")])),
+            None
+        );
+        let nudge = tracker
+            .check(&record, &observed(&[&branch(8, "success")]))
+            .unwrap();
         assert_eq!((nudge.pipeline, nudge.outcome), (8, Outcome::Passed));
         assert_eq!(
             nudge.text(),
@@ -296,24 +359,105 @@ mod tests {
 
         // Seen running first, then finished.
         let mut tracker = Tracker::default();
-        assert_eq!(tracker.check(&record, &[&branch(7, "running")]), None);
-        assert!(tracker.check(&record, &[&branch(7, "failed")]).is_some());
+        assert_eq!(
+            tracker.check(&record, &observed(&[&branch(7, "running")])),
+            None
+        );
+        assert!(
+            tracker
+                .check(&record, &observed(&[&branch(7, "failed")]))
+                .is_some()
+        );
         // A new one that had already finished when first seen still counts: it is not the old.
         let mut tracker = Tracker::default();
-        assert_eq!(tracker.check(&record, &[&branch(7, "success")]), None);
-        assert!(tracker.check(&record, &[&branch(8, "failed")]).is_some());
+        assert_eq!(
+            tracker.check(&record, &observed(&[&branch(7, "success")])),
+            None
+        );
+        assert!(
+            tracker
+                .check(&record, &observed(&[&branch(8, "failed")]))
+                .is_some()
+        );
         // Two current pipelines and no address: which one is meant cannot be known.
         let mut tracker = Tracker::default();
         let two = [&branch(7, "running"), &branch(9, "running")];
-        assert_eq!(tracker.check(&record, &two), None);
+        assert_eq!(tracker.check(&record, &observed(&two)), None);
         let two = [&branch(7, "success"), &branch(9, "success")];
-        assert_eq!(tracker.check(&record, &two), None);
+        assert_eq!(tracker.check(&record, &observed(&two)), None);
+    }
+
+    #[test]
+    fn named_waits_never_accept_another_projects_or_branches_pipeline() {
+        let record = waiting(ADDRESS);
+        let ours = identity();
+        let other_branch = Branch {
+            branch: "feature/unrelated".into(),
+            ..ours.clone()
+        };
+        let other_project = Branch {
+            repo: "gitlab.example.com/group/other".into(),
+            ..ours.clone()
+        };
+        let other_host = Branch {
+            repo: "elsewhere.example.com/group/app".into(),
+            ..ours.clone()
+        };
+        let exact_but_elsewhere = branch(48211, "success");
+        for elsewhere in [&other_project, &other_host] {
+            assert!(
+                Tracker::default()
+                    .check(&record, &[(elsewhere, &exact_but_elsewhere)])
+                    .is_none()
+            );
+        }
+        let mut tracker = Tracker::default();
+        let unrelated_done = branch(48212, "success");
+        let ours_running = branch(48300, "running");
+        let observed = [(&ours, &ours_running), (&other_branch, &unrelated_done)];
+        assert!(tracker.check(&record, &observed).is_none());
+        // Even when our branch is temporarily absent, another branch cannot finish the wait.
+        assert!(
+            tracker
+                .check(&record, &[(&other_branch, &unrelated_done)])
+                .is_none()
+        );
+        let ours_done = branch(48300, "success");
+        let nudge = tracker
+            .check(
+                &record,
+                &[(&ours, &ours_done), (&other_branch, &unrelated_done)],
+            )
+            .unwrap();
+        assert_eq!(nudge.pipeline, 48300);
+    }
+
+    #[test]
+    fn the_named_pipelines_branch_is_remembered_when_the_session_moves() {
+        let mut record = waiting(ADDRESS);
+        let original = Branch {
+            branch: "feature/original".into(),
+            ..identity()
+        };
+        let running = branch(48211, "running");
+        let mut tracker = Tracker::default();
+        assert!(tracker.check(&record, &[(&original, &running)]).is_none());
+        record.branch = "feature/moved".into();
+        let replacement = branch(48300, "success");
+        let nudge = tracker
+            .check(&record, &[(&original, &replacement)])
+            .unwrap();
+        assert_eq!(nudge.pipeline, 48300);
     }
 
     #[test]
     fn only_an_idle_root_session_with_a_standing_wait_is_nudged() {
         let done = with_merge_request(48211, "success");
-        let nudged = |record: &Record| Tracker::default().check(record, &[&done]).is_some();
+        let nudged = |record: &Record| {
+            Tracker::default()
+                .check(record, &observed(&[&done]))
+                .is_some()
+        };
         let record = waiting(ADDRESS);
         assert!(nudged(&record));
         // Working, asking for approval (a dialog is open), ended, or state unknown.
@@ -348,12 +492,12 @@ mod tests {
 
         // A new report is a new wait and can be nudged again; the old one is forgotten.
         let mut tracker = Tracker::default();
-        let first = tracker.check(&record, &[&done]).unwrap();
+        let first = tracker.check(&record, &observed(&[&done])).unwrap();
         let mut again = record.clone();
         again.declared_at += 10;
         again.state_at += 10;
         assert!(!Tracker::stands(&first, &again));
-        assert!(tracker.check(&again, &[&done]).is_some());
+        assert!(tracker.check(&again, &observed(&[&done])).is_some());
         tracker.retain([&again]);
         assert_eq!(tracker.waits.len(), 1);
         tracker.retain([]);
@@ -363,10 +507,14 @@ mod tests {
     #[test]
     fn nothing_from_outside_is_ever_typed() {
         let mut tracker = Tracker::default();
+        let malicious = Branch {
+            repo: "gitlab.example.com/$(reboot)".into(),
+            ..identity()
+        };
         let nudge = tracker
             .check(
                 &waiting("https://gitlab.example.com/$(reboot)/-/pipelines/48211"),
-                &[&with_merge_request(48211, "success")],
+                &[(&malicious, &with_merge_request(48211, "success"))],
             )
             .unwrap();
         let text = nudge.text();
@@ -381,7 +529,10 @@ mod tests {
             "pipelines/abc",
             "48211",
         ] {
-            assert_eq!(target_id(&waiting(target).declared.unwrap().waits[0]), None);
+            assert_eq!(
+                super::target(&waiting(target).declared.unwrap().waits[0]),
+                None
+            );
         }
     }
 }

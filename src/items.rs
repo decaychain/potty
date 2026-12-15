@@ -15,6 +15,7 @@ const MAX_MEMBERS: usize = 64;
 const MAX_BRANCHES: usize = 16;
 const MAX_TICKETS: usize = 16;
 const MAX_TODOS: usize = 32;
+const MAX_REMOVED_TODOS: usize = 256;
 const MAX_DETACHED: usize = 256;
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 /// Branches that many tasks pass through. Working on one says nothing about which item it is.
@@ -134,6 +135,9 @@ pub struct Item {
     pub members: Vec<Member>,
     #[serde(default)]
     pub todos: Vec<Todo>,
+    /// Texts the user removed. Repeated agent declarations must not add them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_todos: Vec<String>,
     /// The user's choice of stage. Without one it follows from what is known; see `stage`.
     #[serde(default)]
     pub stage: Option<Stage>,
@@ -173,12 +177,19 @@ impl Item {
     /// an agent repeating it in every report cannot bring it back.
     fn lacks_todo(&self, text: &str) -> bool {
         let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
-        !text.trim().is_empty() && !self.todos.iter().any(|t| same(&t.text, text))
+        !text.trim().is_empty()
+            && !self.todos.iter().any(|t| same(&t.text, text))
+            && !self.removed_todos.iter().any(|t| same(t, text))
     }
     /// Add a to-do if there is room, making some by dropping the oldest finished one.
     fn add_todo(&mut self, text: &str, from: Option<Session>, now: u64) -> bool {
         let text = text.trim();
-        if !self.lacks_todo(text) || text.len() > 300 || text.chars().any(char::is_control) {
+        if text.is_empty()
+            || self.todos.iter().any(|t| t.text.eq_ignore_ascii_case(text))
+            || (from.is_some() && !self.lacks_todo(text))
+            || text.len() > 300
+            || text.chars().any(char::is_control)
+        {
             return false;
         }
         if self.todos.len() >= MAX_TODOS {
@@ -187,6 +198,8 @@ impl Item {
                 None => return false,
             }
         }
+        // An explicit user addition can restore a previously removed to-do.
+        self.removed_todos.retain(|t| !t.eq_ignore_ascii_case(text));
         self.todos.push(Todo {
             id: unique_id(),
             text: text.to_owned(),
@@ -208,6 +221,11 @@ impl Item {
                 .iter()
                 .all(|b| text(&b.repo, 4400) && !b.branch.is_empty() && text(&b.branch, 256))
             && self.todos.len() <= MAX_TODOS
+            && self.removed_todos.len() <= MAX_REMOVED_TODOS
+            && self
+                .removed_todos
+                .iter()
+                .all(|t| !t.is_empty() && text(t, 300))
             && self.todos.iter().all(|t| {
                 !t.id.is_empty()
                     && t.id.len() <= 64
@@ -236,6 +254,14 @@ impl Item {
 
 fn text(s: &str, max: usize) -> bool {
     s.len() <= max && !s.chars().any(char::is_control)
+}
+
+fn member_title(title: &str) -> String {
+    let mut title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    while title.len() > 120 {
+        title.pop();
+    }
+    title
 }
 
 /// The issue keys a session says its work is for, keeping only what looks like one.
@@ -330,11 +356,18 @@ impl Snapshot {
 
     fn decide(&self, record: &Record) -> Option<Change> {
         // A sub-agent is shown with its parent; it is never a member in its own right.
-        if !record.valid() || record.parent.is_some() || record.parent_pending() {
+        if !record.valid()
+            || !record.has_content()
+            || record.parent.is_some()
+            || record.parent_pending()
+        {
             return None;
         }
         let session = Session::of(record);
-        let title = record.briefing.as_ref().map_or("", |b| b.title.as_str());
+        let title = record
+            .briefing
+            .as_ref()
+            .map_or_else(String::new, |b| member_title(&b.title));
         let branch = Branch::of(record).filter(|b| !b.shared());
         if let Some(item) = self.item_of(&session) {
             let member = item.members.iter().find(|m| m.id == session)?;
@@ -386,8 +419,7 @@ impl Snapshot {
             title: record
                 .briefing
                 .as_ref()
-                .map(|b| crate::agent::excerpt(&b.title, 120))
-                .filter(|t| t.len() <= 120)
+                .map(|b| member_title(&b.title))
                 .unwrap_or_default(),
         };
         let branch = Branch::of(record).filter(|b| !b.shared());
@@ -663,7 +695,7 @@ impl Repository {
                     }
                     let member = snapshot.remove_member(session).unwrap_or(Member {
                         id: session.clone(),
-                        title: title.clone(),
+                        title: member_title(title),
                     });
                     let id = item.clone().unwrap_or_else(unique_id);
                     let item = snapshot.items.entry(id.clone()).or_insert_with(|| Item {
@@ -706,7 +738,12 @@ impl Repository {
                 }
                 Edit::RemoveTodo { id, todo } => {
                     let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
-                    item.todos.retain(|t| &t.id != todo);
+                    if let Some(at) = item.todos.iter().position(|t| &t.id == todo) {
+                        if item.removed_todos.len() >= MAX_REMOVED_TODOS {
+                            return Err(io::Error::other("Too many removed to-dos for this item"));
+                        }
+                        item.removed_todos.push(item.todos.remove(at).text);
+                    }
                     item.updated = now;
                 }
                 Edit::Stage { id, stage } => {
@@ -796,6 +833,55 @@ mod tests {
     fn only(repo: &Repository) -> &Item {
         assert_eq!(repo.snapshot.items.len(), 1);
         repo.snapshot.items.values().next().unwrap()
+    }
+
+    #[test]
+    fn accepted_multiline_titles_are_normalized_and_repeated_hooks_do_not_write() {
+        let temp = Temp::new();
+        let mut repo = temp.repo();
+        let record = titled(
+            session("a", "laptop", "feature/review"),
+            "Révision\n\t des changements",
+        );
+        assert!(record.valid());
+        assert!(repo.observe(&record).unwrap());
+        assert_eq!(only(&repo).title(), "Révision des changements");
+        assert!(!repo.observe(&record).unwrap());
+        assert_eq!(temp.repo().snapshot, repo.snapshot);
+        // The same normalization applies to a session the user assigns before it has an item.
+        repo.apply(&Edit::Assign {
+            session: Session::of(&session("b", "laptop", "main")),
+            title: format!("{}\nfin", "é".repeat(80)),
+            item: None,
+        })
+        .unwrap();
+        let item = repo
+            .snapshot
+            .item_of(&Session::of(&session("b", "laptop", "main")))
+            .unwrap();
+        assert_eq!(item.title(), "é".repeat(60));
+        assert_eq!(temp.repo().snapshot, repo.snapshot);
+    }
+
+    #[test]
+    fn lifecycle_only_sessions_do_not_create_empty_items() {
+        let temp = Temp::new();
+        let mut repo = temp.repo();
+        let mut record = session("empty", "laptop", "feature/empty");
+        record.prompt.clear();
+        for state in [
+            agent::State::Unknown,
+            agent::State::Working,
+            agent::State::ResponseReady,
+            agent::State::Ended,
+        ] {
+            record.state = state;
+            assert!(!repo.observe(&record).unwrap());
+        }
+        assert!(repo.snapshot.items.is_empty());
+        record.state = agent::State::Working;
+        record.prompt = "Review the changes".into();
+        assert!(repo.observe(&record).unwrap());
     }
 
     #[test]
@@ -1069,6 +1155,49 @@ mod tests {
         });
         child.parent_at = 1;
         assert!(!repo.observe(&child).unwrap());
+    }
+
+    #[test]
+    fn removed_to_dos_stay_removed_across_reports_and_restarts() {
+        let temp = Temp::new();
+        let mut repo = temp.repo();
+        let mut record = declaring(
+            session("a", "laptop", "feature/review"),
+            &[],
+            &["Test the build"],
+        );
+        repo.observe(&record).unwrap();
+        let id = only(&repo).id.clone();
+        repo.apply(&Edit::RemoveTodo {
+            id: id.clone(),
+            todo: only(&repo).todos[0].id.clone(),
+        })
+        .unwrap();
+        assert!(
+            !repo.observe(&record).unwrap(),
+            "unchanged hook cannot resurrect the to-do"
+        );
+        let mut restarted = temp.repo();
+        record.declared_at += 1;
+        record.declared.as_mut().unwrap().todos[0] = "  TEST THE BUILD  ".into();
+        assert!(
+            !restarted.observe(&record).unwrap(),
+            "a later report also respects removal"
+        );
+        assert!(only(&restarted).todos.is_empty());
+        // Removing the field entirely from a report also changes nothing.
+        record.declared.as_mut().unwrap().todos.clear();
+        assert!(!restarted.observe(&record).unwrap());
+        // A user can deliberately restore the text through Add to-do.
+        restarted
+            .apply(&Edit::AddTodo {
+                id,
+                text: "Test the build".into(),
+            })
+            .unwrap();
+        assert_eq!(only(&restarted).open_todos(), 1);
+        assert!(only(&restarted).removed_todos.is_empty());
+        assert_eq!(temp.repo().snapshot, restarted.snapshot);
     }
 
     #[test]

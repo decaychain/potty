@@ -358,6 +358,20 @@ impl Record {
     pub fn visible(&self) -> bool {
         self.revision() > self.dismissed
     }
+    /// Lifecycle-only records still help resolve process ancestry, but do not describe work
+    /// to show in the overview. An approval request is actionable even without an excerpt.
+    pub fn has_content(&self) -> bool {
+        !self.prompt.trim().is_empty()
+            || !self.response.trim().is_empty()
+            || self.briefing.is_some()
+            || self.state == State::NeedsYou
+            || self.declared.as_ref().is_some_and(|d| {
+                !d.waits.is_empty() || !d.todos.is_empty() || !d.tickets.is_empty()
+            })
+    }
+    pub fn listed(&self) -> bool {
+        self.visible() && self.has_content()
+    }
     /// Whether it is still open if this session is a sub-agent. Saved contexts wait for the
     /// answer so a sub-agent's first hook cannot replace its parent as the pane's session.
     pub fn parent_pending(&self) -> bool {
