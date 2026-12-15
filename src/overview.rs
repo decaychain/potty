@@ -419,6 +419,18 @@ impl Overview {
             })
     }
 
+    /// Drop offers that can no longer be acted on: the session moved on by itself, or a newer
+    /// conversation took over its pane.
+    pub fn lapse_nudges(&mut self) {
+        let mut nudges = std::mem::take(&mut self.nudges);
+        nudges.retain(|nudge| {
+            let record = self.store.records.get(&nudge.session);
+            record.is_some_and(|record| potty::nudge::Tracker::stands(nudge, record))
+                && self.session_owns_pane(&nudge.session)
+        });
+        self.nudges = nudges;
+    }
+
     /// Take in what the background watcher fetched.
     pub fn observed(&mut self, update: potty::services::Update) {
         use potty::services::Update;
@@ -3497,6 +3509,27 @@ mod tests {
         overview.locations.insert(old_key.clone(), 1);
         overview.store.merge(old.clone());
         assert!(overview.session_owns_pane(&old_key));
+        let declared = potty::agent::Declared {
+            waits: vec![potty::agent::Wait {
+                on: potty::agent::WaitOn::Pipeline,
+                target: String::new(),
+                note: String::new(),
+            }],
+            ..Default::default()
+        };
+        let waiting = overview.store.records.get_mut(&old_key).unwrap();
+        waiting.declared = Some(declared);
+        waiting.declared_at = waiting.state_at.max(waiting.prompt_at);
+        let offer = potty::nudge::Nudge {
+            session: old_key.clone(),
+            declared_at: waiting.declared_at,
+            pipeline: 7,
+            merge_request: None,
+            outcome: potty::nudge::Outcome::Passed,
+        };
+        overview.nudges.push(offer);
+        overview.lapse_nudges();
+        assert_eq!(overview.nudges.len(), 1, "the offer stands");
 
         // A genuine child shares the process/pane but does not replace the input owner.
         let mut child = live_session("child", 1);
@@ -3530,6 +3563,11 @@ mod tests {
             overview.store.merge(replacement.clone());
             assert!(!overview.session_owns_pane(&old_key), "{state:?}");
             assert!(overview.session_owns_pane(&replacement_key));
+            overview.lapse_nudges();
+            assert!(
+                overview.nudges.is_empty(),
+                "no button is left that would do nothing"
+            );
         }
         overview.locations.remove(&replacement_key);
         assert!(

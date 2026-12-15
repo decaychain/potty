@@ -135,7 +135,8 @@ pub struct Item {
     pub members: Vec<Member>,
     #[serde(default)]
     pub todos: Vec<Todo>,
-    /// Texts the user removed. Repeated agent declarations must not add them again.
+    /// Texts the user removed, and finished ones dropped to make room, oldest first. Repeated
+    /// agent declarations must not add them again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_todos: Vec<String>,
     /// The user's choice of stage. Without one it follows from what is known; see `stage`.
@@ -194,7 +195,7 @@ impl Item {
         }
         if self.todos.len() >= MAX_TODOS {
             match self.todos.iter().position(|t| t.done) {
-                Some(finished) => drop(self.todos.remove(finished)),
+                Some(finished) => self.remove_todo(finished),
                 None => return false,
             }
         }
@@ -208,6 +209,14 @@ impl Item {
             created: now,
         });
         true
+    }
+    /// Take a to-do off the list but remember its text, forgetting the oldest such text if
+    /// there are too many.
+    fn remove_todo(&mut self, at: usize) {
+        let text = self.todos.remove(at).text;
+        self.removed_todos.push(text);
+        let excess = self.removed_todos.len().saturating_sub(MAX_REMOVED_TODOS);
+        self.removed_todos.drain(..excess);
     }
     fn valid(&self) -> bool {
         !self.id.is_empty()
@@ -739,10 +748,7 @@ impl Repository {
                 Edit::RemoveTodo { id, todo } => {
                     let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
                     if let Some(at) = item.todos.iter().position(|t| &t.id == todo) {
-                        if item.removed_todos.len() >= MAX_REMOVED_TODOS {
-                            return Err(io::Error::other("Too many removed to-dos for this item"));
-                        }
-                        item.removed_todos.push(item.todos.remove(at).text);
+                        item.remove_todo(at);
                     }
                     item.updated = now;
                 }
@@ -1198,6 +1204,52 @@ mod tests {
         assert_eq!(only(&restarted).open_todos(), 1);
         assert!(only(&restarted).removed_todos.is_empty());
         assert_eq!(temp.repo().snapshot, restarted.snapshot);
+    }
+
+    #[test]
+    fn to_dos_dropped_for_room_stay_gone_and_removing_never_runs_out() {
+        let temp = Temp::new();
+        let mut repo = temp.repo();
+        let record = declaring(
+            session("a", "laptop", "feature/review"),
+            &[],
+            &["Test the build"],
+        );
+        repo.observe(&record).unwrap();
+        let id = only(&repo).id.clone();
+        let add = |repo: &mut Repository, text: String| {
+            let id = id.clone();
+            repo.apply(&Edit::AddTodo { id, text }).unwrap();
+        };
+        let first = |repo: &Repository| only(repo).todos[0].id.clone();
+        let todo = first(&repo);
+        repo.apply(&Edit::Todo {
+            id: id.clone(),
+            todo,
+            done: true,
+        })
+        .unwrap();
+        // A full list drops the finished to-do; the agent repeating it must not reopen it.
+        for n in 0..MAX_TODOS {
+            add(&mut repo, format!("to-do {n}"));
+        }
+        let listed =
+            |repo: &Repository| only(repo).todos.iter().any(|t| t.text == "Test the build");
+        assert!(!listed(&repo));
+        for n in 0..MAX_REMOVED_TODOS + 10 {
+            let todo = first(&repo);
+            repo.apply(&Edit::RemoveTodo {
+                id: id.clone(),
+                todo,
+            })
+            .unwrap();
+            if n == 0 {
+                assert!(!repo.observe(&record).unwrap() && !listed(&repo));
+            }
+            add(&mut repo, format!("more {n}"));
+        }
+        assert_eq!(only(&repo).removed_todos.len(), MAX_REMOVED_TODOS);
+        assert_eq!(temp.repo().snapshot, repo.snapshot);
     }
 
     #[test]

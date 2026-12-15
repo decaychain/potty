@@ -127,8 +127,11 @@ impl Tracker {
         });
         let (_, pipeline, merge_request) = match target(wait) {
             Some((repo, id)) => {
+                // GitLab finds a project whatever the case of its path, so an origin typed by
+                // hand may differ in case from the address GitLab prints.
+                let same = |other: &str| other.eq_ignore_ascii_case(&repo);
                 let current: Vec<_> = current
-                    .filter(|(branch, _, _)| branch.repo == repo)
+                    .filter(|(branch, _, _)| same(&branch.repo))
                     .collect();
                 if let Some(exact) = current.iter().find(|(_, p, _)| p.id == id) {
                     watch.branch = Some(exact.0.clone());
@@ -139,7 +142,7 @@ impl Tracker {
                     let branch = match &watch.branch {
                         Some(branch) => branch.clone(),
                         None => {
-                            let branch = Branch::of(record).filter(|b| b.repo == repo)?;
+                            let branch = Branch::of(record).filter(|b| same(&b.repo))?;
                             watch.branch = Some(branch.clone());
                             branch
                         }
@@ -430,6 +433,16 @@ mod tests {
             )
             .unwrap();
         assert_eq!(nudge.pipeline, 48300);
+    }
+
+    #[test]
+    fn a_project_is_the_same_whatever_the_case_of_its_path() {
+        let record = waiting("https://GitLab.example.com/Group/App/-/pipelines/48211");
+        for id in [48211, 48300] {
+            let done = branch(id, "success");
+            let nudge = Tracker::default().check(&record, &observed(&[&done]));
+            assert_eq!(nudge.unwrap().pipeline, id);
+        }
     }
 
     #[test]

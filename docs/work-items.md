@@ -171,7 +171,7 @@ A nudge is typed into a terminal, so the rules for sending one are narrow:
   approval, where the text would answer the dialog.
 - Only a session that is not a sub-agent, since a sub-agent shares its parent's pane.
 - Only while that conversation still owns the pane. A newer conversation in the same process
-  or pane blocks the older one, even if the older session never reported an end. Ownership
+  or pane blocks the older one, and withdraws an offer already shown, even if the older session never reported an end. Ownership
   and the standing wait are checked again before the delayed Enter is pressed.
 - Only while the wait stands: once you prompt the session, or it reports again, the offer lapses.
 - At most once per declared wait.
@@ -291,8 +291,8 @@ window's changes when the panel opens or a view is selected, and every write bui
 newest stored state.
 
 The file holds item names, ticket keys, repository identities, branch names, to-do texts, and
-for each member the host, agent, session ID and last briefing title. Each item also remembers up
-to 256 removed to-do texts. Up to 512 items are kept; beyond that the
+for each member the host, agent, session ID and last briefing title. Each item also remembers the
+last 256 to-do texts that were removed or dropped to make room. Up to 512 items are kept; beyond that the
 longest-untouched closed item is dropped first. An unreadable or invalid file is reported in the
 panel and never overwritten.
 

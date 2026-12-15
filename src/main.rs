@@ -5360,7 +5360,6 @@ impl App {
     /// See whether a pipeline some idle session waits for has finished, and tell it or offer
     /// to. Runs whenever a session or the observed state changes.
     fn check_nudges(&mut self) {
-        use potty::nudge::Tracker;
         let (Some(auto), Some(repo)) = (self.config.nudge_mode(), &self.items) else {
             self.overview.nudges.clear();
             return;
@@ -5378,12 +5377,7 @@ impl App {
             found.extend(self.nudges.check(record, &branches));
         }
         self.nudges.retain(self.overview.store.records.values());
-        // An offer lapses when the session moves on by itself.
-        let store = &self.overview.store;
-        self.overview.nudges.retain(|nudge| {
-            let record = store.records.get(&nudge.session);
-            record.is_some_and(|record| Tracker::stands(nudge, record))
-        });
+        self.overview.lapse_nudges();
         for nudge in found {
             match self.nudge_pane(&nudge) {
                 // Unasked only into a pane the user is not looking at: text arriving in the
