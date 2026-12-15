@@ -77,8 +77,8 @@ Items with live sessions come first, in session order; the others follow, most r
 first. The **All / Needs you / Ready** filters apply to sessions, and with one active only items
 with matching sessions are shown.
 
-An unfolded card offers **Rename**, **Add to-do**, **Stage** and **Close item**. **New item** at
-the top creates an empty item to assign sessions to. **Show closed items** in the panel's `...`
+An unfolded card offers **Rename**, **Add to-do**, **Stage** and **Close item**. **New item**,
+to the right of the filters, creates an empty item to assign sessions to. **Show closed items** in the panel's `...`
 menu lists closed items again, so one closed by mistake can be reopened.
 
 ### Stages
@@ -260,7 +260,7 @@ none is not treated as approved until someone has looked.
 
 A background thread polls. An item with a listed session is refreshed every 45 seconds, any
 other open item every 5 minutes, and a branch with a running pipeline every 20 seconds.
-**Refresh** in the Items view asks again at once. Closed items are not polled. A branch costs
+**Refresh GitLab and JIRA** in the panel's `...` menu asks again at once. Closed items are not polled. A branch costs
 one request, plus two per open merge request, or one more without any; a ticket costs one.
 
 Requests are made by running the system's `curl`, so Potty itself contains no HTTP or TLS code

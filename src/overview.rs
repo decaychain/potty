@@ -737,6 +737,12 @@ impl Overview {
                     }
                     if self.items.is_some() {
                         ui.checkbox(&mut self.show_closed, "Show closed items");
+                        if !(self.observed_branches.is_empty() && self.observed_tickets.is_empty())
+                            && ui.button("Refresh GitLab and JIRA").clicked()
+                        {
+                            self.actions.push(OverviewAction::RefreshObserved);
+                            ui.close();
+                        }
                     }
                     if self.demo && ui.button("Reset sample sessions").clicked() {
                         self.dismissed.clear();
@@ -800,6 +806,20 @@ impl Overview {
                             .count()
                     };
                     ui.selectable_value(&mut self.filter, filter, format!("{label} {count}"));
+                }
+                if self.view == View::Items && self.items.is_some() {
+                    let label = "New item";
+                    align_right(ui, label);
+                    if ui
+                        .button(label)
+                        .on_hover_text("Create an empty work item to assign sessions to")
+                        .clicked()
+                    {
+                        self.actions
+                            .push(OverviewAction::Item(potty::items::Edit::Create {
+                                name: "New work item".into(),
+                            }));
+                    }
                 }
             });
         }
@@ -1324,7 +1344,7 @@ impl Overview {
         {
             return;
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.spacing_mut().button_padding.x = 4.0;
             if let Some((owner, id, context)) = &context {
@@ -1389,18 +1409,17 @@ impl Overview {
                 self.dock_button(ui, key, true);
             }
             if self.demo || self.live_view() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Dismiss").clicked() {
-                        if self.demo {
-                            self.dismissed.insert(key.to_owned());
-                        } else if let Some(record) = self.store.records.get_mut(key) {
-                            record.dismissed = record.revision();
-                            self.actions
-                                .push(OverviewAction::Dismiss(Box::new(record.clone())));
-                        }
-                        self.expanded = None;
+                align_right(ui, "Dismiss");
+                if ui.small_button("Dismiss").clicked() {
+                    if self.demo {
+                        self.dismissed.insert(key.to_owned());
+                    } else if let Some(record) = self.store.records.get_mut(key) {
+                        record.dismissed = record.revision();
+                        self.actions
+                            .push(OverviewAction::Dismiss(Box::new(record.clone())));
                     }
-                });
+                    self.expanded = None;
+                }
             }
         });
         let Some((owner, id, context)) = context else {
@@ -1815,26 +1834,6 @@ impl Overview {
         {
             self.collapsed_items.remove(*id);
         }
-        ui.horizontal(|ui| {
-            if ui
-                .small_button("New item")
-                .on_hover_text("Create an empty work item to assign sessions to")
-                .clicked()
-            {
-                self.actions
-                    .push(OverviewAction::Item(potty::items::Edit::Create {
-                        name: "New work item".into(),
-                    }));
-            }
-            if !(self.observed_branches.is_empty() && self.observed_tickets.is_empty())
-                && ui
-                    .small_button("Refresh")
-                    .on_hover_text("Ask GitLab and JIRA again now")
-                    .clicked()
-            {
-                self.actions.push(OverviewAction::RefreshObserved);
-            }
-        });
         // Items with live sessions keep the session order; the rest follow, newest first. A
         // closed item stays listed for as long as one of its sessions is.
         let mut order: Vec<&potty::items::Item> = snapshot
@@ -2199,7 +2198,7 @@ impl Overview {
                         });
                         return;
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.spacing_mut().button_padding.x = 4.0;
                         if ui.small_button("Rename").clicked() {
@@ -2208,7 +2207,7 @@ impl Overview {
                         if ui.small_button("Add to-do").clicked() {
                             editor = Some((item.id.clone(), String::new(), true));
                         }
-                        ui.menu_button(egui::RichText::new("Stage").small(), |ui| {
+                        small_menu_button(ui, "Stage", |ui| {
                             let choices = [(None, "Automatic")]
                                 .into_iter()
                                 .chain(Stage::ALL.map(|s| (Some(s), s.label())));
@@ -2227,15 +2226,14 @@ impl Overview {
                                 }
                             }
                         });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let label = if item.closed { "Reopen" } else { "Close item" };
-                            if ui.small_button(label).clicked() {
-                                edit = Some(Edit::Close {
-                                    id: item.id.clone(),
-                                    closed: !item.closed,
-                                });
-                            }
-                        });
+                        let label = if item.closed { "Reopen" } else { "Close item" };
+                        align_right(ui, label);
+                        if ui.small_button(label).clicked() {
+                            edit = Some(Edit::Close {
+                                id: item.id.clone(),
+                                closed: !item.closed,
+                            });
+                        }
                     });
                 });
         });
@@ -2288,7 +2286,7 @@ impl Overview {
         choices.sort_by_key(|(updated, ..)| std::cmp::Reverse(*updated));
         choices.truncate(24);
         let mut edit = None;
-        ui.menu_button(egui::RichText::new("Item").small(), |ui| {
+        small_menu_button(ui, "Item", |ui| {
             for (_, id, name) in &choices {
                 let name = potty::agent::excerpt(name, 48);
                 if ui.radio(current.as_ref() == Some(id), name).clicked() {
@@ -2318,7 +2316,6 @@ impl Overview {
                 ui.close();
             }
         })
-        .response
         .on_hover_text("Move this session to another work item");
         if let Some(edit) = edit {
             self.actions.push(OverviewAction::Item(edit));
@@ -2787,6 +2784,32 @@ fn live_matches(state: potty::agent::State, filter: Filter) -> bool {
         Filter::NeedsYou => state == potty::agent::State::NeedsYou,
         Filter::Finished => state == potty::agent::State::ResponseReady,
     }
+}
+
+/// In a wrapped row, move on so that a button with this label ends at the right edge. Without
+/// the room for it, do nothing: the button then wraps to the next line instead of overlapping.
+fn align_right(ui: &mut egui::Ui, label: &str) {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.into(), font, egui::Color32::PLACEHOLDER);
+    let width = text.size().x + 2.0 * ui.spacing().button_padding.x;
+    let gap = ui.available_size_before_wrap().x - width - 2.0;
+    if gap > 0.0 {
+        ui.add_space(gap);
+    }
+}
+
+/// A menu button as tall as `Ui::small_button`. The stock one is taller, and a row that grows
+/// partway leaves the buttons already placed in it sitting higher than the rest.
+fn small_menu_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    egui::containers::menu::MenuButton::from_button(egui::Button::new(label).small())
+        .ui(ui, contents)
+        .0
 }
 
 #[cfg(test)]
@@ -3594,6 +3617,94 @@ mod tests {
 
     #[test]
     #[allow(deprecated)]
+    fn buttons_in_the_items_view_line_up_at_every_panel_width() {
+        use potty::items::{Item, Member, Session, Snapshot};
+        // The narrowest docked panel, the default one, and one covering a small window.
+        for (window, font) in [(780.0, 13.0), (900.0, 13.0), (340.0, 13.0), (780.0, 18.0)] {
+            let mut overview = Overview::live();
+            overview.open = true;
+            let record = live_session("a", 1);
+            let mut snapshot = Snapshot::default();
+            snapshot.items.insert(
+                "one".into(),
+                Item {
+                    id: "one".into(),
+                    name: "New dashboard".into(),
+                    members: vec![Member {
+                        id: Session::of(&record),
+                        title: String::new(),
+                    }],
+                    created: 1,
+                    updated: 1,
+                    ..Item::default()
+                },
+            );
+            overview.expanded = Some(record.key());
+            overview.store.merge(record);
+            overview.set_items(Some(snapshot));
+            let ctx = egui::Context::default();
+            crate::apply_chrome_style(&ctx, font);
+            let mut output = None;
+            for _ in 0..3 {
+                output = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(window, 900.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        overview.show(ctx);
+                    },
+                ));
+            }
+            let output = output.unwrap();
+            // Where a text's line box is, whatever letters it has.
+            let place = |text: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == text => {
+                            Some(t.galley.rect.translate(t.pos.to_vec2()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("Missing {text} at {window}/{font}"))
+            };
+            for labels in [
+                &["Rename", "Add to-do", "Stage", "Close item"][..],
+                &["Item", "Dismiss"],
+                &["All 1", "Needs you 0", "Ready 0", "New item"],
+            ] {
+                let places: Vec<_> = labels.iter().map(|l| place(l)).collect();
+                for pair in places.windows(2) {
+                    // Large text in the narrowest panel may wrap a button, but never covers one.
+                    if font > 13.0 {
+                        assert!(!pair[0].intersects(pair[1]), "{labels:?}: {places:?}");
+                        continue;
+                    }
+                    assert!(
+                        (pair[0].center().y - pair[1].center().y).abs() < 0.6,
+                        "{labels:?} at {window}/{font}: {places:?}"
+                    );
+                    assert!(pair[0].right() < pair[1].left(), "{labels:?}: {places:?}");
+                }
+            }
+            for label in ["New item", "Close item", "Dismiss"] {
+                let right = place(label).right();
+                assert!(right <= window, "{label} is cut off at {window}/{font}");
+                assert!(
+                    font > 13.0 || right > window - 40.0,
+                    "{label} is not at the right edge at {window}: {right}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
     fn work_items_group_their_sessions_and_report_who_has_the_ball() {
         use potty::agent::{Parent, State};
         use potty::items::{Branch, Edit, Item, Member, Session, Snapshot};
@@ -3696,6 +3807,20 @@ mod tests {
                 .top()
         };
 
+        // The middle of a text's line, whatever letters it has.
+        let line = |output: &egui::FullOutput, text: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == text => {
+                        Some(t.pos.y + t.galley.rect.center().y)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing {text}"))
+        };
+
         let output = shown(&mut overview);
         // The item with live sessions leads; its sessions and their sub-agents sit under it.
         let order = [
@@ -3726,6 +3851,21 @@ mod tests {
             assert!(find(&output, text).is_some(), "Missing {text}");
         }
         assert!(find(&output, "PTT-128").is_some());
+        // Buttons sharing a row share a line, and New item has no row of its own.
+        let same_line = |labels: &[&str]| {
+            let centers: Vec<f32> = labels.iter().map(|l| line(&output, l)).collect();
+            assert!(
+                centers.iter().all(|y| (y - centers[0]).abs() < 0.6),
+                "{labels:?} sit at {centers:?}"
+            );
+        };
+        same_line(&["Rename", "Add to-do", "Stage", "Close item"]);
+        same_line(&["All 3", "Needs you 0", "Ready 0", "New item"]);
+        assert!(
+            find(&output, "New item").unwrap().right()
+                > find(&output, "Close item").unwrap().right() - 4.0,
+            "New item is at the right edge"
+        );
         // The sub-agent's state counts for the item it works in.
         let child = live_session("c", 1).key();
         overview.store.records.get_mut(&child).unwrap().state = State::NeedsYou;
@@ -3946,10 +4086,6 @@ mod tests {
 
         let before = texts(&mut overview);
         assert!(ready(&before) == 2 && has(&before, "In progress | 1 session"));
-        assert!(
-            !has(&before, "Refresh"),
-            "nothing to refresh until a service answered"
-        );
 
         overview.observed(Update::Branch(
             branch.clone(),
@@ -3973,7 +4109,6 @@ mod tests {
             "pipeline running | 1 of 2 approvals",
             "PTT-128",
             "In Review",
-            "Refresh",
         ] {
             assert!(has(&after, text), "Missing {text} in {after:?}");
         }
