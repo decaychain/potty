@@ -5,26 +5,26 @@ Origin: Potty
 Label: Potty
 Suite: stable
 Codename: stable
-Date: Tue, 15 Dec 2026 23:13:06 UTC
+Date: Wed, 16 Dec 2026 23:52:13 UTC
 Architectures: amd64
 Components: main
 Description: Potty terminal emulator APT repository
 MD5Sum:
- ff342c07f99e0b56c68be2cbc3140928 1579 main/binary-amd64/Packages
- 88bde12a05698e1755b0b0ce6736a8c8 821 main/binary-amd64/Packages.gz
+ 9b5054356e982db17cd220559a7f6ad5 1579 main/binary-amd64/Packages
+ 406ff2bd66839a4adac7873b52e33522 819 main/binary-amd64/Packages.gz
  ca629b36f0cfc9812a257f10df88dd84 131 main/binary-amd64/Release
 SHA1:
- 3df6d6dfb85fc4412ce8b383f2730c1f91022945 1579 main/binary-amd64/Packages
- fff00b3e5c54d233969b7e22ae9860df3ff9de48 821 main/binary-amd64/Packages.gz
+ 842c77c48e123722250727b2eee4bc0fbbca035c 1579 main/binary-amd64/Packages
+ 6e627961a41201ddcc8ebd96e9f7609cb68f9c92 819 main/binary-amd64/Packages.gz
  7eaab59f65f118d6f362a1ec4e6ceab046bf44c7 131 main/binary-amd64/Release
 SHA256:
- af581f88bebebdeb98a5d4ccc4071c2c7e28a62a87a9241c33435c42bfd5ce24 1579 main/binary-amd64/Packages
- 4d52ec10bb2bb12c33e75fcc7df03cae271cb2c62609cf40f7c1f11963ec25a6 821 main/binary-amd64/Packages.gz
+ 06dbbcbdf87e10e78748f1d0f9ace985071652a08b6a0cb47665cde1df94e0ec 1579 main/binary-amd64/Packages
+ 998d9ba67ee46ad0506a131468afb24d4b463da1ee85eee82ec978555cb6c455 819 main/binary-amd64/Packages.gz
  935c8785bcb9d9c449ea581f90585f0a205110907f211a2427352820d78e2eb2 131 main/binary-amd64/Release
 -----BEGIN PGP SIGNATURE-----
 
-iHUEARYKAB0WIQSplwom4iCHh01u0FZtw96lJ24TmAUCayHJggAKCRBtw96lJ24T
-mP+SAQD3dXPHkN+B+0oOptpX2W+uDj9mqVXqerX0Nd4cHxJj6AEAwMPOAdN+aLcV
-u4RgXbd9z9w3AxmTavuTyvxS0sNbMgM=
-=Vvcd
+iHQEARYKAB0WIQSplwom4iCHh01u0FZtw96lJ24TmAUCayMkLQAKCRBtw96lJ24T
+mKEsAPYxmz5n92b+rcx+yVg7fsLfgl4PJ/VubPO6oSmvjKfgAPwLCHcWpwv2aHOI
+SpJcMtXjBHHx16RUTwZNAOPmBaeUCA==
+=2Bh/
 -----END PGP SIGNATURE-----
