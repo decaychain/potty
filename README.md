@@ -238,4 +238,5 @@ they're actually missed.
 
 ## License
 
-[MIT](LICENSE) — do what you like with it.
+[MIT](LICENSE) — do what you like with it. The bundled Ubuntu Medium font is under the
+[Ubuntu Font Licence](assets/fonts/UFL.txt).

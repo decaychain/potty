@@ -2,7 +2,7 @@
 
 use crate::{
     chrome_accent, chrome_bg, chrome_error, chrome_hover, chrome_magenta, chrome_muted,
-    chrome_stroke, chrome_text, chrome_warn, icon_button,
+    chrome_stroke, chrome_surface_2, chrome_text, chrome_warn, icon_button,
 };
 
 const MIN_TERMINAL_WIDTH: f32 = 440.0;
@@ -110,6 +110,17 @@ impl WorkState {
     }
 }
 
+/// Where a session's row is, which decides how much it shows.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Place {
+    /// A list of nothing but sessions: every row in full.
+    #[default]
+    List,
+    /// In the Items view: two lines, and more only for the focused or expanded session.
+    /// `last` is the one at the bottom of its item's box.
+    Items { last: bool },
+}
+
 /// What only a live session's row has, beyond the briefing every row shows.
 #[derive(Clone, Copy, Default)]
 struct RowExtras<'a> {
@@ -119,6 +130,8 @@ struct RowExtras<'a> {
     subagents: (usize, usize),
     /// Waits and to-dos the session declared, as display lines.
     declared: &'a [String],
+    subagent: bool,
+    place: Place,
 }
 
 struct SampleSession<'a> {
@@ -1877,7 +1890,7 @@ impl Overview {
             ui.label(egui::RichText::new("No sessions").color(chrome_muted()));
         }
         for r in &records {
-            self.live_row(ui, r, &records, reveal.as_deref());
+            self.live_row(ui, r, &records, reveal.as_deref(), Place::List);
         }
         // Do not keep pulling the scroll position toward a filtered-out or missing session.
         self.reveal_focus = false;
@@ -1904,6 +1917,7 @@ impl Overview {
         r: &potty::agent::Record,
         records: &[potty::agent::Record],
         reveal: Option<&str>,
+        place: Place,
     ) {
         use potty::agent::State;
         let key = r.key();
@@ -1938,10 +1952,11 @@ impl Overview {
         } else {
             r.state_at
         };
-        let age = format!(
-            "{}m ago",
-            potty::agent::now().saturating_sub(ts) / 60_000_000_000
-        );
+        let age = match potty::agent::now().saturating_sub(ts) / 60_000_000_000 {
+            minutes @ ..120 => format!("{minutes}m ago"),
+            minutes @ ..2880 => format!("{}h ago", minutes / 60),
+            minutes => format!("{}d ago", minutes / 1440),
+        };
         let fallback_title = if r.prompt.is_empty() {
             "Agent session".to_owned()
         } else {
@@ -1979,7 +1994,7 @@ impl Overview {
             .as_ref()
             .map(|b| b.milestones.iter().map(String::as_str).collect())
             .unwrap_or_default();
-        let place = if r.branch.is_empty() {
+        let location = if r.branch.is_empty() {
             r.cwd.clone()
         } else {
             format!("{} | {}", r.branch, r.cwd)
@@ -2009,7 +2024,7 @@ impl Overview {
                 (_, true) => "Sub-agent",
             },
             host: &r.host,
-            cwd: &place,
+            cwd: &location,
             state: WorkState::from_live(r.state),
             availability: (r.state != State::Ended && !self.locations.contains_key(&key))
                 .then_some("Pane unavailable"),
@@ -2042,6 +2057,8 @@ impl Overview {
                         background_tasks: background,
                         subagents,
                         declared: &declared,
+                        subagent: r.parent.is_some(),
+                        place,
                     },
                 )
             };
@@ -2138,14 +2155,42 @@ impl Overview {
                 .flatten()
                 .map(|index| &records[*index])
                 .collect();
-            let open = ui
-                .push_id(("item", &item.id), |ui| self.item_header(ui, item, &live))
-                .inner;
-            if open {
-                for record in live {
-                    self.live_row(ui, record, &records, reveal.as_deref());
+            let open = !self.collapsed_items.contains(&item.id);
+            // One frame holds the item and its sessions, so it is plain where an item ends. A
+            // folded one is outlined the same way only while one of its sessions has the focus.
+            let focused = self.focused_pane.is_some()
+                && live
+                    .iter()
+                    .any(|r| self.locations.get(&r.key()).copied() == self.focused_pane);
+            let stroke = if open || focused {
+                item_box_stroke()
+            } else {
+                chrome_stroke()
+            };
+            let whole = ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.push_id(("item", &item.id), |ui| self.item_header(ui, item, &live));
+                if !open {
+                    return;
                 }
-            }
+                for (index, record) in live.iter().enumerate() {
+                    let inset = if index == 0 { 0.0 } else { 9.0 };
+                    let x = ui.max_rect().x_range().shrink(inset);
+                    let line = if index == 0 { stroke } else { chrome_stroke() };
+                    let line = egui::Shape::hline(x, ui.cursor().top(), line);
+                    let last = index + 1 == live.len();
+                    let place = Place::Items { last };
+                    self.live_row(ui, record, &records, reveal.as_deref(), place);
+                    // Over the highlight of the rows it separates.
+                    ui.painter().add(line);
+                }
+            });
+            ui.painter().rect_stroke(
+                whole.response.rect,
+                ITEM_CORNER,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
             ui.add_space(6.0);
         }
         if !unassigned.is_empty() {
@@ -2156,9 +2201,9 @@ impl Overview {
                     .color(chrome_muted()),
             )
             .on_hover_text("Sessions in no work item. Expand one and use Item to assign it.");
-            ui.separator();
             for index in unassigned {
-                self.live_row(ui, &records[index], &records, reveal.as_deref());
+                let place = Place::Items { last: true };
+                self.live_row(ui, &records[index], &records, reveal.as_deref(), place);
             }
         }
         self.reveal_focus = false;
@@ -2235,13 +2280,13 @@ impl Overview {
         }
     }
 
-    /// One work item's card. Returns whether its sessions should be listed below it.
+    /// The top of one work item's box, or all of it while folded: then always two lines.
     fn item_header(
         &mut self,
         ui: &mut egui::Ui,
         item: &potty::items::Item,
         live: &[&potty::agent::Record],
-    ) -> bool {
+    ) {
         use potty::items::{Edit, Stage};
         let collapsed = self.collapsed_items.contains(&item.id);
         let observed = self.observed_for(item);
@@ -2271,7 +2316,7 @@ impl Overview {
         let builder = egui::UiBuilder::new().sense(egui::Sense::click());
         let card = ui.scope_builder(builder, |ui| {
             egui::Frame::NONE
-                .inner_margin(egui::Margin::symmetric(8, 7))
+                .inner_margin(egui::Margin::symmetric(9, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 4.0;
@@ -2287,43 +2332,74 @@ impl Overview {
                                 .size()
                                 .x
                         });
-                        let title_width = (ui.available_width() - ball_width - 30.0).max(30.0);
+                        fold_arrow(ui, !collapsed);
+                        let title_width = (ui.available_width() - ball_width - 12.0).max(30.0);
+                        // Heavier than a session's title: the two are told apart at a glance.
+                        let mut font = egui::TextStyle::Body.resolve(ui.style());
+                        font.family = crate::title_family();
+                        let height = ui.fonts_mut(|fonts| fonts.row_height(&font));
                         ui.allocate_ui_with_layout(
-                            egui::vec2(title_width, ui.text_style_height(&egui::TextStyle::Body)),
+                            egui::vec2(title_width, height),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(item.title()).strong())
-                                        .truncate(),
-                                )
+                                let title = egui::RichText::new(item.title()).font(font).strong();
+                                ui.add(egui::Label::new(title).truncate())
                             },
                         )
                         .inner
                         .on_hover_text(item.title());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(if collapsed { ">" } else { "v" });
                             ui.label(egui::RichText::new(ball).small().color(ball_color));
                         });
                     });
+                    let mut about = format!(
+                        "{} | {}",
+                        stage.label(),
+                        match sessions {
+                            0 => "no live session".to_owned(),
+                            1 => "1 session".to_owned(),
+                            n => format!("{n} sessions"),
+                        }
+                    );
+                    if collapsed {
+                        match item.open_todos() {
+                            0 => {}
+                            1 => about.push_str(" | 1 to-do"),
+                            n => about.push_str(&format!(" | {n} to-dos")),
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add_space(FOLD_ARROW + ui.spacing().item_spacing.x);
+                            stage_rail(ui, stage, 56.0);
+                            if let Some(ticket) = item.tickets.first() {
+                                self.ticket_name(ui, ticket);
+                            }
+                            if item.tickets.len() > 1 {
+                                let more = format!("+{}", item.tickets.len() - 1);
+                                ui.label(egui::RichText::new(more).small().color(chrome_muted()))
+                                    .on_hover_text(item.tickets[1..].join(", "));
+                            }
+                            let about = egui::RichText::new(about).small().color(chrome_muted());
+                            ui.add(egui::Label::new(about).truncate());
+                        });
+                        return;
+                    }
+                    stage_rail(ui, stage, ui.available_width()).on_hover_text(about);
                     if !item.tickets.is_empty() || !item.branches.is_empty() {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             for ticket in &item.tickets {
-                                let name = egui::RichText::new(ticket)
-                                    .small()
-                                    .color(crate::chrome_blue());
-                                let Some(state) = self.observed_tickets.get(ticket) else {
-                                    ui.label(name);
+                                let state = self
+                                    .observed_tickets
+                                    .get(ticket)
+                                    .filter(|state| state.error.is_none());
+                                // The status sits closer to its ticket than to the next thing.
+                                let gap = if state.is_some() { 4.0 } else { 8.0 };
+                                ui.spacing_mut().item_spacing.x = gap;
+                                self.ticket_name(ui, ticket);
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let Some(state) = state else {
                                     continue;
                                 };
-                                if let Some(error) = &state.error {
-                                    ui.label(name).on_hover_text(error);
-                                    continue;
-                                }
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.add(egui::Hyperlink::from_label_and_url(name, &state.url))
-                                    .on_hover_text(&state.summary);
-                                ui.spacing_mut().item_spacing.x = 8.0;
                                 ui.label(egui::RichText::new(&state.status).small().color(
                                     if state.done {
                                         WorkState::Finished.color()
@@ -2345,39 +2421,6 @@ impl Overview {
                             }
                         });
                     }
-                    // The stage rail: steps passed, the current one, steps still ahead.
-                    let (rail, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 4.0),
-                        egui::Sense::hover(),
-                    );
-                    let gap = 3.0;
-                    let step = (rail.width() - gap * 4.0) / 5.0;
-                    for (index, at) in Stage::ALL.into_iter().enumerate() {
-                        let left = rail.left() + index as f32 * (step + gap);
-                        let segment = egui::Rect::from_min_size(
-                            egui::pos2(left, rail.top()),
-                            egui::vec2(step, rail.height()),
-                        );
-                        let color = match at.cmp(&stage) {
-                            std::cmp::Ordering::Less => WorkState::Finished.color(),
-                            std::cmp::Ordering::Equal => chrome_accent(),
-                            std::cmp::Ordering::Greater => chrome_hover(),
-                        };
-                        ui.painter().rect_filled(segment, 2, color);
-                    }
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} | {}",
-                            stage.label(),
-                            match sessions {
-                                0 => "no live session".to_owned(),
-                                1 => "1 session".to_owned(),
-                                n => format!("{n} sessions"),
-                            }
-                        ))
-                        .small()
-                        .color(chrome_muted()),
-                    );
                     for seen in &observed {
                         if observed_lines(ui, seen)
                             && let Some(link) = &seen.link
@@ -2401,11 +2444,16 @@ impl Overview {
                                         .color(chrome_accent()),
                                 );
                                 let tell = format!("Tell {}", tool_name(record.tool));
-                                if ui
-                                    .add_enabled(
-                                        self.session_owns_pane(&key),
-                                        egui::Button::new(tell).small(),
-                                    )
+                                let button = ui.add_enabled(
+                                    self.session_owns_pane(&key),
+                                    egui::Button::new(tell).small(),
+                                );
+                                if !button.enabled() {
+                                    // Else the click would reach the card and fold it.
+                                    let id = button.id.with("disabled");
+                                    ui.interact(button.rect, id, egui::Sense::click());
+                                }
+                                if button
                                     .on_hover_text(format!(
                                         "Types this into the session's pane and presses Enter:\n{}",
                                         nudge.text()
@@ -2448,21 +2496,10 @@ impl Overview {
                             .on_hover_text(hover);
                         }
                     }
-                    // Open to-dos always show; finished ones only on the unfolded card.
-                    let todos: Vec<&potty::items::Todo> = item
-                        .todos
-                        .iter()
-                        .filter(|todo| !todo.done || !collapsed)
-                        .collect();
-                    if !todos.is_empty() {
-                        ui.label(
-                            egui::RichText::new("For you")
-                                .small()
-                                .strong()
-                                .color(chrome_muted()),
-                        );
+                    if !item.todos.is_empty() {
+                        ui.add_space(TODO_PADDING);
                     }
-                    for todo in todos {
+                    for todo in &item.todos {
                         let mut done = todo.done;
                         let mut text = egui::RichText::new(&todo.text);
                         if todo.done {
@@ -2472,28 +2509,30 @@ impl Overview {
                             Some(session) => format!("Asked by {}", tool_name(session.tool)),
                             None => "Added by you".to_owned(),
                         };
-                        let response = ui
-                            .checkbox(&mut done, text)
-                            .on_hover_text(format!("{who}. Right-click to remove."));
-                        if response.changed() {
-                            edit = Some(Edit::Todo {
-                                id: item.id.clone(),
-                                todo: todo.id.clone(),
-                                done,
-                            });
-                        }
-                        response.context_menu(|ui| {
-                            if ui.button("Remove to-do").clicked() {
+                        // A long text wraps beside the remove control, not under it.
+                        let layout = egui::Layout::right_to_left(egui::Align::Min);
+                        ui.with_layout(layout, |ui| {
+                            if remove_button(ui, "Remove to-do").clicked() {
                                 edit = Some(Edit::RemoveTodo {
                                     id: item.id.clone(),
                                     todo: todo.id.clone(),
                                 });
-                                ui.close();
                             }
+                            let layout = egui::Layout::top_down(egui::Align::Min);
+                            ui.with_layout(layout, |ui| {
+                                let response = ui.checkbox(&mut done, text).on_hover_text(who);
+                                if response.changed() {
+                                    edit = Some(Edit::Todo {
+                                        id: item.id.clone(),
+                                        todo: todo.id.clone(),
+                                        done,
+                                    });
+                                }
+                            });
                         });
                     }
-                    if collapsed {
-                        return;
+                    if !item.todos.is_empty() {
+                        ui.add_space(TODO_PADDING);
                     }
                     if let Some((_, name, todo)) = &mut editor {
                         self.item_editor_visible = true;
@@ -2590,18 +2629,21 @@ impl Overview {
             card.response.scroll_to_me(None);
             self.reveal_work_item = None;
         }
+        let color = if focused || (collapsed && card.response.hovered()) {
+            chrome_hover()
+        } else if collapsed {
+            chrome_bg()
+        } else {
+            chrome_surface_2()
+        };
+        let mut corners = egui::CornerRadius::same(ITEM_CORNER);
+        if !collapsed && !live.is_empty() {
+            (corners.sw, corners.se) = (0, 0);
+        }
         ui.painter().set(
             fill,
-            egui::Shape::rect_filled(card.response.rect, 4, crate::chrome_surface()),
+            egui::Shape::rect_filled(card.response.rect, corners, color),
         );
-        if focused {
-            ui.painter().rect_stroke(
-                card.response.rect,
-                4,
-                active_item_stroke(),
-                egui::StrokeKind::Inside,
-            );
-        }
         if let Some(editor) = editor.filter(|_| !stop_editing) {
             self.item_editor = Some(editor);
         }
@@ -2611,7 +2653,27 @@ impl Overview {
         if let Some((nudge, send)) = answered {
             self.actions.push(OverviewAction::Nudge { nudge, send });
         }
-        !collapsed
+    }
+
+    /// A ticket key, linked once JIRA has been asked about it.
+    fn ticket_name(&self, ui: &mut egui::Ui, ticket: &str) {
+        let name = egui::RichText::new(ticket)
+            .small()
+            .color(crate::chrome_blue());
+        match self.observed_tickets.get(ticket) {
+            None => {
+                ui.label(name);
+            }
+            Some(state) => match &state.error {
+                Some(error) => {
+                    ui.label(name).on_hover_text(error);
+                }
+                None => {
+                    ui.add(egui::Hyperlink::from_label_and_url(name, &state.url))
+                        .on_hover_text(&state.summary);
+                }
+            },
+        }
     }
 
     /// The control on a session's row that moves it between work items.
@@ -2699,6 +2761,8 @@ impl Overview {
             background_tasks,
             subagents,
             declared,
+            subagent,
+            place,
         } = extras;
         let expanded = self.expanded.as_deref() == Some(session.id);
         let linked = self.locations.get(session.id).copied();
@@ -2706,148 +2770,148 @@ impl Overview {
         let background = ui.painter().add(egui::Shape::Noop);
         let builder = egui::UiBuilder::new().sense(egui::Sense::click());
         let item = ui.scope_builder(builder, |ui| {
-            let row = egui::Frame::NONE
-                .inner_margin(egui::Margin::symmetric(8, 9))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.spacing_mut().interact_size.y = ui.text_style_height(&egui::TextStyle::Body);
-                    ui.horizontal(|ui| {
-                        let status = if session.availability.is_some() {
-                            format!("Last: {}", session.state.label().to_lowercase())
-                        } else {
-                            session.state.label().to_owned()
-                        };
-                        let status_width = ui.fonts_mut(|fonts| {
-                            fonts
-                                .layout_no_wrap(
-                                    status.clone(),
-                                    egui::TextStyle::Small.resolve(ui.style()),
-                                    session.state.color(),
-                                )
-                                .size()
-                                .x
-                        });
-                        let title_width = (ui.available_width() - status_width - 30.0).max(30.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(title_width, ui.text_style_height(&egui::TextStyle::Body)),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(session.title).strong())
-                                        .truncate(),
-                                )
-                            },
-                        )
-                        .inner
-                        .on_hover_text(session.title);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(if expanded { "v" } else { ">" });
-                            ui.label(
-                                egui::RichText::new(status)
-                                    .small()
-                                    .color(session.state.color()),
-                            );
-                        });
-                    });
-                    let location = format!("{} | {} | {}", session.tool, session.host, session.cwd);
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&location).small().color(chrome_muted()))
-                            .truncate(),
-                    )
-                    .on_hover_text(location);
-                    if prompt_only {
-                        prompt_excerpt(ui, session.summary);
-                    } else {
-                        ui.add(egui::Label::new(session.summary).truncate())
-                            .on_hover_text(session.summary);
-                    }
-                    let next = format!(
-                        "{}: {}",
-                        if session.state == WorkState::NeedsYou {
-                            "Needs you"
-                        } else {
-                            "Next"
-                        },
-                        session.next
-                    );
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&next).color(
-                            if session.state == WorkState::NeedsYou {
-                                chrome_warn()
-                            } else {
-                                chrome_muted()
-                            },
-                        ))
-                        .truncate(),
-                    )
-                    .on_hover_text(next);
-                    if let Some((background, at)) = background_tasks {
-                        let label = format!(
-                            "Background: {} {}{}",
-                            background.tasks,
-                            if background.tasks == 1 { "task" } else { "tasks" },
-                            if background.monitors > 0 {
-                                format!(" ({} {})", background.monitors,
-                                    if background.monitors == 1 { "monitor" } else { "monitors" })
-                            } else { String::new() },
-                        );
-                        ui.label(egui::RichText::new(label).small().color(crate::chrome_accent()))
-                            .on_hover_text(format!(
-                                "Last reported at turn end, {}m ago. Refreshed on the next turn end; not a live process check.",
-                                potty::agent::now().saturating_sub(at) / 60_000_000_000,
-                            ));
-                    }
-                    if subagents.0 > 0 {
-                        let label = format!(
-                            "Sub-agents: {}{}",
-                            subagents.0,
-                            if subagents.1 > 0 {
-                                format!(" ({} working)", subagents.1)
-                            } else {
-                                String::new()
-                            },
-                        );
-                        ui.label(egui::RichText::new(label).small().color(chrome_muted()))
-                            .on_hover_text(
-                                "Sessions this one started that have not ended. Listed below it.",
-                            );
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{source} | {}", session.age))
-                                .small()
-                                .color(chrome_muted()),
-                        );
-                        if let Some(availability) = session.availability {
-                            ui.label(
-                                egui::RichText::new(availability)
-                                    .small()
-                                    .color(chrome_error()),
-                            );
-                        } else if session.state == WorkState::Finished {
-                            ui.label(
-                                egui::RichText::new("Unreviewed")
-                                    .small()
-                                    .color(chrome_warn()),
-                            );
-                        }
-                    });
-                });
-            if session.state == WorkState::NeedsYou {
-                let rect = row.response.rect;
-                ui.painter().line_segment(
-                    [
-                        rect.left_top() + egui::vec2(0.0, 9.0),
-                        rect.left_bottom() - egui::vec2(0.0, 9.0),
-                    ],
-                    egui::Stroke::new(2.0, chrome_warn()),
+            if place != Place::List {
+                compact_lines(
+                    ui,
+                    session,
+                    prompt_only,
+                    // A sub-agent shares its parent's pane, so the focus is not its own.
+                    expanded || (focused && !subagent),
+                    expanded,
+                    background_tasks,
+                    subagents,
                 );
+            } else {
+                let row = egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(8, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.spacing_mut().interact_size.y =
+                            ui.text_style_height(&egui::TextStyle::Body);
+                        ui.horizontal(|ui| {
+                            let status = if session.availability.is_some() {
+                                format!("Last: {}", session.state.label().to_lowercase())
+                            } else {
+                                session.state.label().to_owned()
+                            };
+                            let status_width = ui.fonts_mut(|fonts| {
+                                fonts
+                                    .layout_no_wrap(
+                                        status.clone(),
+                                        egui::TextStyle::Small.resolve(ui.style()),
+                                        session.state.color(),
+                                    )
+                                    .size()
+                                    .x
+                            });
+                            let title_width =
+                                (ui.available_width() - status_width - 30.0).max(30.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(
+                                    title_width,
+                                    ui.text_style_height(&egui::TextStyle::Body),
+                                ),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(session.title).strong(),
+                                        )
+                                        .truncate(),
+                                    )
+                                },
+                            )
+                            .inner
+                            .on_hover_text(session.title);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(if expanded { "v" } else { ">" });
+                                    ui.label(
+                                        egui::RichText::new(status)
+                                            .small()
+                                            .color(session.state.color()),
+                                    );
+                                },
+                            );
+                        });
+                        let location =
+                            format!("{} | {} | {}", session.tool, session.host, session.cwd);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&location).small().color(chrome_muted()),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(location);
+                        if prompt_only {
+                            prompt_excerpt(ui, session.summary);
+                        } else {
+                            ui.add(egui::Label::new(session.summary).truncate())
+                                .on_hover_text(session.summary);
+                        }
+                        let next = format!(
+                            "{}: {}",
+                            if session.state == WorkState::NeedsYou {
+                                "Needs you"
+                            } else {
+                                "Next"
+                            },
+                            session.next
+                        );
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&next).color(
+                                if session.state == WorkState::NeedsYou {
+                                    chrome_warn()
+                                } else {
+                                    chrome_muted()
+                                },
+                            ))
+                            .truncate(),
+                        )
+                        .on_hover_text(next);
+                        if let Some((background, at)) = background_tasks {
+                            background_line(ui, background, at);
+                        }
+                        subagents_line(ui, subagents);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{source} | {}", session.age))
+                                    .small()
+                                    .color(chrome_muted()),
+                            );
+                            if let Some(availability) = session.availability {
+                                ui.label(
+                                    egui::RichText::new(availability)
+                                        .small()
+                                        .color(chrome_error()),
+                                );
+                            } else if session.state == WorkState::Finished {
+                                ui.label(
+                                    egui::RichText::new("Unreviewed")
+                                        .small()
+                                        .color(chrome_warn()),
+                                );
+                            }
+                        });
+                    });
+                if session.state == WorkState::NeedsYou {
+                    let rect = row.response.rect;
+                    ui.painter().line_segment(
+                        [
+                            rect.left_top() + egui::vec2(0.0, 9.0),
+                            rect.left_bottom() - egui::vec2(0.0, 9.0),
+                        ],
+                        egui::Stroke::new(2.0, chrome_warn()),
+                    );
+                }
             }
             if expanded {
                 egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(8, 8))
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         ui.label(
                             egui::RichText::new(source)
                                 .small()
@@ -2859,12 +2923,14 @@ impl Overview {
                         }
                         ui.add(egui::Label::new(session.next).wrap());
                         ui.add_space(6.0);
-                        if !session.milestones.is_empty() { ui.label(
-                            egui::RichText::new("Milestones")
-                                .small()
-                                .strong()
-                                .color(chrome_muted()),
-                        ); }
+                        if !session.milestones.is_empty() {
+                            ui.label(
+                                egui::RichText::new("Milestones")
+                                    .small()
+                                    .strong()
+                                    .color(chrome_muted()),
+                            );
+                        }
                         for milestone in session.milestones {
                             ui.add(egui::Label::new(format!("- {milestone}")).wrap());
                         }
@@ -2890,7 +2956,9 @@ impl Overview {
                             prompt_excerpt(ui, prompt);
                         }
                         ui.add_space(6.0);
-                        if !self.demo { self.context_details(ui, session.id); }
+                        if !self.demo {
+                            self.context_details(ui, session.id);
+                        }
                         self.item_actions(ui, session.id);
                     });
             }
@@ -2920,17 +2988,27 @@ impl Overview {
             };
         }
         let item_rect = response.rect;
+        let mut corners = egui::CornerRadius::ZERO;
+        if place == (Place::Items { last: true }) {
+            (corners.sw, corners.se) = (ITEM_CORNER, ITEM_CORNER);
+        }
         if response.hovered() || focused {
             ui.painter().set(
                 background,
-                egui::Shape::rect_filled(item_rect, 0, chrome_hover()),
+                egui::Shape::rect_filled(item_rect, corners, chrome_hover()),
             );
         }
         if focused {
-            ui.painter()
-                .rect_stroke(item_rect, 0, active_item_stroke(), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(
+                item_rect,
+                corners,
+                active_item_stroke(),
+                egui::StrokeKind::Inside,
+            );
         }
-        ui.separator();
+        if place == Place::List {
+            ui.separator();
+        }
         response
     }
 }
@@ -3207,6 +3285,227 @@ fn dock_icon_button(ui: &mut egui::Ui, dock: bool, what: &str, height: f32) -> e
         ));
     }
     response
+}
+
+/// Corner radius of a work item's box.
+const ITEM_CORNER: u8 = 6;
+/// Width of the control that says whether an item is folded.
+const FOLD_ARROW: f32 = 12.0;
+
+/// Around an unfolded work item, and between it and its sessions.
+fn item_box_stroke() -> egui::Stroke {
+    egui::Stroke::new(1.0, chrome_hover().lerp_to_gamma(chrome_muted(), 0.4))
+}
+
+/// Above and below an item's to-do list, on top of the usual spacing.
+const TODO_PADDING: f32 = 5.0;
+
+/// A small cross, as tall as a line of text.
+fn remove_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let height = ui.spacing().interact_size.y;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, height), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    let active = response.hovered() || response.has_focus();
+    if active {
+        ui.painter().rect_filled(rect, 4, chrome_hover());
+    }
+    let color = if active {
+        chrome_text()
+    } else {
+        chrome_muted()
+    };
+    let cross = egui::Rect::from_center_size(rect.center(), egui::vec2(7.0, 7.0));
+    let stroke = egui::Stroke::new(1.2, color);
+    ui.painter()
+        .line_segment([cross.left_top(), cross.right_bottom()], stroke);
+    ui.painter()
+        .line_segment([cross.right_top(), cross.left_bottom()], stroke);
+    response.on_hover_text(label)
+}
+
+fn fold_arrow(ui: &mut egui::Ui, open: bool) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(FOLD_ARROW, ui.text_style_height(&egui::TextStyle::Body)),
+        egui::Sense::hover(),
+    );
+    let points = if open {
+        [(-4.0, -2.0), (0.0, 2.0), (4.0, -2.0)]
+    } else {
+        [(-2.0, -4.0), (2.0, 0.0), (-2.0, 4.0)]
+    };
+    ui.painter().add(egui::Shape::line(
+        points.map(|(x, y)| rect.center() + egui::vec2(x, y)).into(),
+        egui::Stroke::new(1.5, chrome_muted()),
+    ));
+}
+
+/// The five stages as a bar: steps passed, the current one, steps still ahead.
+fn stage_rail(ui: &mut egui::Ui, stage: potty::items::Stage, width: f32) -> egui::Response {
+    let (rail, response) = ui.allocate_exact_size(egui::vec2(width, 4.0), egui::Sense::hover());
+    let gap = if width < 100.0 { 2.0 } else { 3.0 };
+    let step = (rail.width() - gap * 4.0) / 5.0;
+    for (index, at) in potty::items::Stage::ALL.into_iter().enumerate() {
+        let left = rail.left() + index as f32 * (step + gap);
+        let segment = egui::Rect::from_min_size(
+            egui::pos2(left, rail.top()),
+            egui::vec2(step, rail.height()),
+        );
+        let color = match at.cmp(&stage) {
+            std::cmp::Ordering::Less => WorkState::Finished.color(),
+            std::cmp::Ordering::Equal => chrome_accent(),
+            std::cmp::Ordering::Greater => chrome_hover().lerp_to_gamma(chrome_muted(), 0.2),
+        };
+        ui.painter().rect_filled(segment, 2, color);
+    }
+    response
+}
+
+/// A session's row in the Items view: a state dot and title, then what comes next. `full`
+/// adds where it runs and what it reported, unless `expanded` details below do that.
+fn compact_lines(
+    ui: &mut egui::Ui,
+    session: &SampleSession,
+    prompt_only: bool,
+    full: bool,
+    expanded: bool,
+    background_tasks: Option<(&potty::agent::Background, u64)>,
+    subagents: (usize, usize),
+) {
+    const DOT: f32 = 8.0;
+    let small = |text: &str, color| egui::RichText::new(text).small().color(color);
+    let color = session.state.color();
+    // Text on the left, cut short where needed to leave room for a short one on the right.
+    let pair = |ui: &mut egui::Ui, left: egui::RichText, hover: &str, right: egui::RichText| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(right);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(left).truncate())
+                    .on_hover_text(hover);
+            });
+        });
+    };
+    egui::Frame::NONE
+        .inner_margin(egui::Margin::symmetric(9, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 3.0);
+            ui.spacing_mut().interact_size.y = ui.text_style_height(&egui::TextStyle::Body);
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(
+                    egui::vec2(DOT, ui.spacing().interact_size.y),
+                    egui::Sense::hover(),
+                );
+                // Hollow while nothing is going on, so that color is not all that tells.
+                if matches!(
+                    session.state,
+                    WorkState::Working | WorkState::NeedsYou | WorkState::ResponseReady
+                ) {
+                    ui.painter().circle_filled(dot.center(), DOT / 2.0, color);
+                } else {
+                    ui.painter().circle_stroke(
+                        dot.center(),
+                        DOT / 2.0 - 0.75,
+                        egui::Stroke::new(1.5, color),
+                    );
+                }
+                let status = match session.availability {
+                    Some(_) => format!("Last: {}", session.state.label().to_lowercase()),
+                    None => session.state.label().to_owned(),
+                };
+                let title = egui::RichText::new(session.title).color(chrome_text());
+                pair(ui, title, session.title, small(&status, color));
+            });
+            let indent = (DOT + ui.spacing().item_spacing.x) as i8;
+            egui::Frame::NONE
+                .inner_margin(egui::Margin {
+                    left: indent,
+                    ..Default::default()
+                })
+                .show(ui, |ui| {
+                    if full {
+                        let place =
+                            format!("{} | {} | {}", session.tool, session.host, session.cwd);
+                        ui.add(egui::Label::new(small(&place, chrome_muted())).truncate())
+                            .on_hover_text(&place);
+                        if let Some(availability) = session.availability {
+                            ui.label(small(availability, chrome_error()));
+                        }
+                        if prompt_only {
+                            prompt_excerpt(ui, session.summary);
+                        } else if !expanded {
+                            ui.add(egui::Label::new(session.summary).truncate())
+                                .on_hover_text(session.summary);
+                        }
+                    }
+                    let (label, tone) = if session.state == WorkState::NeedsYou {
+                        ("Needs you", chrome_warn())
+                    } else {
+                        ("Next", chrome_muted())
+                    };
+                    let next = format!("{label}: {}", session.next);
+                    ui.horizontal(|ui| {
+                        let age = small(session.age, chrome_muted());
+                        pair(ui, small(&next, tone), &next, age);
+                    });
+                    if let Some((background, at)) = background_tasks {
+                        background_line(ui, background, at);
+                    }
+                    if full {
+                        subagents_line(ui, subagents);
+                    }
+                });
+        });
+}
+
+/// Background tasks a session reported when its turn ended.
+fn background_line(ui: &mut egui::Ui, background: &potty::agent::Background, at: u64) {
+    let label = format!(
+        "Background: {} {}{}",
+        background.tasks,
+        if background.tasks == 1 {
+            "task"
+        } else {
+            "tasks"
+        },
+        if background.monitors > 0 {
+            format!(
+                " ({} {})",
+                background.monitors,
+                if background.monitors == 1 {
+                    "monitor"
+                } else {
+                    "monitors"
+                }
+            )
+        } else {
+            String::new()
+        },
+    );
+    ui.label(egui::RichText::new(label).small().color(crate::chrome_accent()))
+                            .on_hover_text(format!(
+                                "Last reported at turn end, {}m ago. Refreshed on the next turn end; not a live process check.",
+                                potty::agent::now().saturating_sub(at) / 60_000_000_000,
+                            ));
+}
+
+/// How many sub-agents a session has, if any.
+fn subagents_line(ui: &mut egui::Ui, subagents: (usize, usize)) {
+    if subagents.0 == 0 {
+        return;
+    }
+    let label = format!(
+        "Sub-agents: {}{}",
+        subagents.0,
+        if subagents.1 > 0 {
+            format!(" ({} working)", subagents.1)
+        } else {
+            String::new()
+        },
+    );
+    ui.label(egui::RichText::new(label).small().color(chrome_muted()))
+        .on_hover_text("Sessions this one started that have not ended. Listed below it.");
 }
 
 fn active_item_stroke() -> egui::Stroke {
@@ -4297,6 +4596,15 @@ mod tests {
         assert_eq!(overview.sorted_records().len(), 2);
         let shown = texts(&mut overview);
         assert!(shown.iter().any(|t| t == "Check pipeline"));
+        // The session that started it says so when it shows more than two lines.
+        overview.expanded = overview
+            .store
+            .records
+            .keys()
+            .find(|k| k.contains("root"))
+            .cloned();
+        texts(&mut overview);
+        let shown = texts(&mut overview);
         assert!(shown.iter().any(|t| t.starts_with("Sub-agents: 1")));
         // An approval is useful information even if no prompt excerpt was supplied.
         ghost.prompt.clear();
@@ -4922,11 +5230,10 @@ mod tests {
         // The item with live sessions leads; its sessions and their sub-agents sit under it.
         let order = [
             "New dashboard",
-            "In progress | 1 session",
+            "Rename",
             "Task a",
             "Task c",
             "Idle thing",
-            "Planned | no live session",
             "Unassigned",
             "Task u",
         ];
@@ -4982,6 +5289,11 @@ mod tests {
         click(&mut overview, "New dashboard");
         let output = shown(&mut overview);
         assert!(find(&output, "Task a").is_none() && find(&output, "Task c").is_none());
+        // Folded, it is two lines: no buttons, but the stage and what it holds.
+        let about = find(&output, "In progress | 1 session").unwrap();
+        assert!(about.bottom() < find(&output, "Idle thing").unwrap().top());
+        assert!(about.top() - top(&output, "New dashboard") < 30.0);
+        assert!(find(&output, "Rename").unwrap().top() > top(&output, "Idle thing"));
         assert!(find(&output, "Task u").is_some() && find(&output, "Rename").is_some());
         // Folding is the user's choice: a session taking focus in a folded item leaves it
         // folded, and the card is outlined in the session's place.
@@ -4989,7 +5301,7 @@ mod tests {
             let title = find(output, "New dashboard").unwrap();
             output.shapes.iter().any(|s| match &s.shape {
                 egui::Shape::Rect(r) => {
-                    r.stroke == active_item_stroke() && r.rect.contains_rect(title)
+                    r.stroke == item_box_stroke() && r.rect.contains_rect(title)
                 }
                 _ => false,
             })
@@ -5004,7 +5316,35 @@ mod tests {
         assert!(find(&shown(&mut overview), "Task a").is_none());
         click(&mut overview, "New dashboard");
         let output = shown(&mut overview);
-        assert!(find(&output, "Task a").is_some() && !outlined(&output));
+        assert!(find(&output, "Task a").is_some() && outlined(&output));
+        // Sessions take two lines; the focused one also says where it runs. Its sub-agent is
+        // in the same pane but does not have the focus itself.
+        let places = |overview: &mut Overview| {
+            let output = shown(overview);
+            let texts = output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            });
+            texts.filter(|t| t.contains("Claude | host")).count()
+        };
+        assert_eq!(places(&mut overview), 0);
+        overview.sync_focus(1);
+        assert_eq!(places(&mut overview), 1);
+        overview.sync_focus(4);
+        // Its one frame holds the sessions as well.
+        let holds = |output: &egui::FullOutput, text: &str| {
+            let text = find(output, text).unwrap();
+            output.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Rect(r) => {
+                    r.stroke == item_box_stroke()
+                        && r.rect.contains_rect(text)
+                        && r.rect.contains_rect(find(output, "New dashboard").unwrap())
+                }
+                _ => false,
+            })
+        };
+        assert!(holds(&output, "Task a") && holds(&output, "Task c"));
+        assert!(!holds(&output, "Idle thing") && !holds(&output, "Task u"));
 
         // The card's actions and the session's item menu ask for edits; they do not apply them.
         overview.actions.clear();
@@ -5040,7 +5380,7 @@ mod tests {
         }
         overview.set_items(Some(snapshot));
         let output = shown(&mut overview);
-        assert!(find(&output, "Done | 1 session").is_some() && find(&output, "Reopen").is_some());
+        assert!(find(&output, "Reopen").is_some());
         assert!(find(&output, "Idle thing").is_none());
 
         // Turned off, the panel is the plain session list again.
@@ -5198,8 +5538,16 @@ mod tests {
         // The session's own row says "Response ready" too; the card adds a second one.
         let ready = |texts: &[String]| texts.iter().filter(|t| *t == "Response ready").count();
 
-        let before = texts(&mut overview);
-        assert!(ready(&before) == 2 && has(&before, "In progress | 1 session"));
+        // An unfolded card shows the stage as a bar; folded, it is spelled out.
+        let staged = |overview: &mut Overview, stage: &str| {
+            overview.collapsed_items.insert("one".into());
+            let shown = texts(overview);
+            overview.collapsed_items.clear();
+            has(&shown, &format!("{stage} | 1 session"))
+        };
+
+        assert_eq!(ready(&texts(&mut overview)), 2);
+        assert!(staged(&mut overview, "In progress"));
 
         overview.observed(Update::Branch(
             branch.clone(),
@@ -5218,7 +5566,6 @@ mod tests {
         let after = texts(&mut overview);
         for text in [
             "Waiting on CI",
-            "In review | 1 session",
             "!482",
             "pipeline running",
             "1 of 2 approvals",
@@ -5227,6 +5574,7 @@ mod tests {
         ] {
             assert!(has(&after, text), "Missing {text} in {after:?}");
         }
+        assert!(staged(&mut overview, "In review"));
         assert_eq!(
             ready(&after),
             1,
@@ -5251,7 +5599,7 @@ mod tests {
             &failed,
             "GitLab refused the token for gitlab.example.com (401)"
         ));
-        assert!(ready(&failed) == 2 && has(&failed, "In progress | 1 session"));
+        assert!(ready(&failed) == 2 && staged(&mut overview, "In progress"));
         overview.observed(Update::Problem(Some("services.toml: bad".into())));
         assert!(has(&texts(&mut overview), "Services: services.toml: bad"));
         overview.observed(Update::Problem(None));
@@ -5317,10 +5665,7 @@ mod tests {
         overview.set_items(Some(snapshot.clone()));
         let mut other = mr("success", 2, true);
         other.state = "merged".into();
-        for (source, stage) in [
-            ("fix/other", "In progress | 1 session"),
-            ("feature/PTT-128", "Done | 1 session"),
-        ] {
+        for (source, stage) in [("fix/other", "In progress"), ("feature/PTT-128", "Done")] {
             other.source = source.into();
             overview.observed(Update::Link(
                 links[0].clone(),
@@ -5330,7 +5675,8 @@ mod tests {
                 },
             ));
             let shown = texts(&mut overview);
-            assert!(has(&shown, stage) && has(&shown, "merged"), "{shown:?}");
+            assert!(has(&shown, "merged"), "{shown:?}");
+            assert!(staged(&mut overview, stage), "{source}");
         }
         snapshot.items.get_mut("one").unwrap().links.clear();
         overview.set_items(Some(snapshot.clone()));
@@ -5450,7 +5796,6 @@ mod tests {
         // An open to-do means the item needs the user, whatever else is going on.
         let shown = texts(&mut overview);
         for text in [
-            "For you",
             "Test the build by hand",
             "Answer the reviewer",
             "Claude waits on a pipeline: e2e suite",
@@ -5475,6 +5820,31 @@ mod tests {
         overview.store.records.get_mut(&a).unwrap().declared = Some(waiting(WaitOn::User, ""));
         let shown = texts(&mut overview);
         assert!(needs(&shown) && has(&shown, "Claude waits on you"));
+        // The cross beside a to-do asks to remove it, and does not fold the card.
+        let shown = texts(&mut overview);
+        let at = |text: &str| shown.iter().find(|(t, _)| t == text).unwrap().1;
+        let cross = egui::pos2(
+            at("Close item").right() - 4.0,
+            at("Answer the reviewer").center().y,
+        );
+        overview.actions.clear();
+        run(&mut overview, vec![egui::Event::PointerMoved(cross)]);
+        for pressed in [true, false] {
+            run(
+                &mut overview,
+                vec![egui::Event::PointerButton {
+                    pos: cross,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }],
+            );
+        }
+        assert!(matches!(
+            overview.actions.pop(),
+            Some(OverviewAction::Item(Edit::RemoveTodo { id, .. })) if id == "one"
+        ));
+        assert!(overview.collapsed_items.is_empty());
         // A wait stops counting once the session works again or was prompted after it.
         overview.store.records.get_mut(&a).unwrap().state = State::Working;
         let shown = texts(&mut overview);
@@ -5485,12 +5855,13 @@ mod tests {
         let shown = texts(&mut overview);
         assert!(!needs(&shown) && !has(&shown, "Claude waits on you"));
 
-        // Folded, a card keeps its open to-dos in view and drops the finished ones.
+        // Folded, a card counts its open to-dos.
         snapshot.items.get_mut("one").unwrap().todos[0].done = false;
         overview.set_items(Some(snapshot.clone()));
         overview.collapsed_items.insert("one".into());
         let shown = texts(&mut overview);
-        assert!(has(&shown, "Test the build by hand") && !has(&shown, "Answer the reviewer"));
+        assert!(shown.iter().any(|(t, _)| t.ends_with(" | 1 to-do")));
+        assert!(needs(&shown) && !has(&shown, "Test the build by hand"));
         overview.collapsed_items.clear();
 
         // Writing a to-do by hand.

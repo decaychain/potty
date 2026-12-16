@@ -1207,7 +1207,35 @@ fn warning_frame() -> egui::Frame {
         .corner_radius(egui::CornerRadius::same(6))
 }
 
+/// egui ships its UI font in one light weight only. This is the same font, heavier; for what it
+/// lacks it falls back on the same fonts. Its license is in `assets/fonts/UFL.txt`.
+const TITLE_FONT: &[u8] = include_bytes!("../assets/fonts/Ubuntu-Medium.ttf");
+
+fn title_family() -> egui::FontFamily {
+    egui::FontFamily::Name("title".into())
+}
+
+/// Make `title_family` usable in this context, once. Must run before the pass that uses it.
+fn install_fonts(ctx: &egui::Context) {
+    let id = egui::Id::new("potty-fonts-installed");
+    if ctx.data(|data| data.get_temp::<bool>(id)).unwrap_or(false) {
+        return;
+    }
+    ctx.data_mut(|data| data.insert_temp(id, true));
+    let mut fonts = egui::FontDefinitions::default();
+    let name = "Ubuntu-Medium".to_owned();
+    fonts.font_data.insert(
+        name.clone(),
+        std::sync::Arc::new(egui::FontData::from_static(TITLE_FONT)),
+    );
+    let mut family = vec![name];
+    family.extend(fonts.families[&egui::FontFamily::Proportional].clone());
+    fonts.families.insert(title_family(), family);
+    ctx.set_fonts(fonts);
+}
+
 fn apply_chrome_style(ctx: &egui::Context, ui_size: f32) {
+    install_fonts(ctx);
     ctx.global_style_mut(|style| {
         for st in [egui::TextStyle::Body, egui::TextStyle::Button] {
             if let Some(f) = style.text_styles.get_mut(&st) {

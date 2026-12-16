@@ -58,9 +58,10 @@ its items stay on that host.
 
 ## The Items view
 
-The panel opens on **Items** when work items are enabled. Each item is a card showing its title,
-its tickets and branches, a five-step stage rail, and a line such as `In progress | 2 sessions`.
-At the top right the card says who has to act next. It is the first of these that applies:
+The panel opens on **Items** when work items are enabled. Each item is a box. Its top part, the
+card, shows the title, a five-step stage bar (hover it for the stage's name), and the tickets and
+branches. Its live sessions are in the same box below. At the top right the card says who has to
+act next. It is the first of these that applies:
 
 1. **Needs you**: a session asks for approval, the item has an open to-do, or an idle session
    declared that it waits on you.
@@ -73,13 +74,19 @@ At the top right the card says who has to act next. It is the first of these tha
    **Waiting on reviewer**, or **Waiting**.
 7. The sessions' own state: **Response ready**, **Idle**, or **No live session**.
 
-Below the stage line the card lists, when there are any: merge requests and pipelines, lines
-such as `Claude waits on a pipeline: e2e suite`, and a **For you** checklist. Open to-dos are
-always shown; finished ones only on an unfolded card. Tick one off when you have done it;
-right-click it to remove it.
+The card then lists, when there are any: merge requests and pipelines, lines such as
+`Claude waits on a pipeline: e2e suite`, and your to-dos as a checklist. Tick one off when you
+have done it; the cross beside it removes it, ticked off or not.
 
-The item's live sessions are listed under the card exactly as in the Current view, with their
-sub-agents nested. Click the card to fold them away. Only you fold and unfold: when a pane whose
+A session takes two lines here: a dot in the color of its state with its title and state, then
+what comes next and when it last reported. The dot is filled while the session works, needs you
+or has answered, else hollow. The session in the focused pane also shows where it runs and its
+summary, and an expanded one all its details. Sub-agents are nested. The Current view shows
+every session in full.
+
+Click the card to fold the item to two lines: its title and who has to act next, then the stage,
+its first ticket, and the number of sessions and open to-dos. A pipeline result waiting for you
+to pass on shows in the label; unfold the item to answer it. Only you fold and unfold: when a pane whose
 session is in a folded item takes focus, the card is scrolled to and outlined but stays folded.
 Items with live sessions come first, in session order; the others follow, most recently changed
 first. The **All / Needs you / Ready** filters apply to sessions, and with one active only items
