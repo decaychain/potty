@@ -5335,8 +5335,10 @@ impl App {
         for item in repo.snapshot.items.values().filter(|item| !item.closed) {
             let active = item.members.iter().any(|m| live.contains(&m.id));
             let branches = item.branches.iter().cloned().map(Target::Branch);
+            let links = item.links.iter().cloned().map(Target::Link);
             let tickets = item.tickets.iter().cloned().map(Target::Ticket);
-            targets.extend(branches.chain(tickets).map(|target| (target, active)));
+            let all = branches.chain(links).chain(tickets);
+            targets.extend(all.map(|target| (target, active)));
         }
         watcher.set_targets(targets);
     }
@@ -5374,7 +5376,8 @@ impl App {
                 continue;
             };
             let branches = self.overview.observed_branches_for(item);
-            found.extend(self.nudges.check(record, &branches));
+            let links = self.overview.observed_links_for(item);
+            found.extend(self.nudges.check(record, &branches, &links));
         }
         self.nudges.retain(self.overview.store.records.values());
         self.overview.lapse_nudges();

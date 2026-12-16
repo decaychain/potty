@@ -1,6 +1,6 @@
 //! Work items: the user's unit of work, one layer above agent sessions. Kept on the workstation
 //! only, because one item gathers sessions from several hosts and none of them owns it.
-use crate::agent::Record;
+use crate::agent::{Link, Record};
 use crate::notify::Tool;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,6 +17,8 @@ const MAX_TICKETS: usize = 16;
 const MAX_TODOS: usize = 32;
 const MAX_REMOVED_TODOS: usize = 256;
 const MAX_DETACHED: usize = 256;
+const MAX_LINKS: usize = 8;
+const MAX_HIDDEN_LINKS: usize = 64;
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 /// Branches that many tasks pass through. Working on one says nothing about which item it is.
 const SHARED_BRANCHES: &[&str] = &["main", "master", "develop", "trunk"];
@@ -139,13 +141,19 @@ pub struct Item {
     /// agent declarations must not add them again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_todos: Vec<String>,
+    /// Merge requests and pipelines its sessions gave the address of, oldest first. They need
+    /// not be on one of its branches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
+    /// Links the user took off the item, and ones dropped to make room.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_links: Vec<Link>,
     /// The user's choice of stage. Without one it follows from what is known; see `stage`.
     #[serde(default)]
     pub stage: Option<Stage>,
     #[serde(default)]
     pub closed: bool,
-    /// Kept in the panel's dock, with all its sessions, instead of in the list. Never set on a
-    /// closed item.
+    /// Kept in the panel's dock, with all its sessions, instead of in the list.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub docked: bool,
     pub created: u64,
@@ -222,6 +230,25 @@ impl Item {
         let excess = self.removed_todos.len().saturating_sub(MAX_REMOVED_TODOS);
         self.removed_todos.drain(..excess);
     }
+    fn lacks_link(&self, link: &Link) -> bool {
+        link.valid() && !self.links.contains(link) && !self.hidden_links.contains(link)
+    }
+    fn add_link(&mut self, link: Link) {
+        if !self.lacks_link(&link) {
+            return;
+        }
+        if self.links.len() >= MAX_LINKS {
+            self.hide_link(0);
+        }
+        self.links.push(link);
+    }
+    /// Take a link off but remember it: the session that gave it keeps reporting it.
+    fn hide_link(&mut self, at: usize) {
+        let link = self.links.remove(at);
+        self.hidden_links.push(link);
+        let excess = self.hidden_links.len().saturating_sub(MAX_HIDDEN_LINKS);
+        self.hidden_links.drain(..excess);
+    }
     fn valid(&self) -> bool {
         !self.id.is_empty()
             && self.id.len() <= 128
@@ -233,6 +260,9 @@ impl Item {
                 .branches
                 .iter()
                 .all(|b| text(&b.repo, 4400) && !b.branch.is_empty() && text(&b.branch, 256))
+            && self.links.len() <= MAX_LINKS
+            && self.hidden_links.len() <= MAX_HIDDEN_LINKS
+            && self.links.iter().chain(&self.hidden_links).all(Link::valid)
             && self.todos.len() <= MAX_TODOS
             && self.removed_todos.len() <= MAX_REMOVED_TODOS
             && self
@@ -407,7 +437,8 @@ impl Snapshot {
                 || declared_todos(record).iter().any(|t| {
                     item.lacks_todo(t)
                         && (item.todos.len() < MAX_TODOS || item.todos.iter().any(|t| t.done))
-                });
+                })
+                || record.mentioned().iter().any(|link| item.lacks_link(link));
             return (retitled || moved || declares).then(|| Change::Touch {
                 item: item.id.clone(),
             });
@@ -497,6 +528,9 @@ impl Snapshot {
         for todo in declared_todos(record) {
             item.add_todo(todo, Some(Session::of(record)), now);
         }
+        for link in record.mentioned() {
+            item.add_link(link);
+        }
         item.updated = now;
         self.evict();
     }
@@ -570,6 +604,11 @@ pub enum Edit {
     Close {
         id: String,
         closed: bool,
+    },
+    /// Take a merge request or pipeline an agent linked off an item, for good.
+    HideLink {
+        id: String,
+        link: Link,
     },
     /// Move an item into the dock or back to the list.
     Dock {
@@ -787,19 +826,23 @@ impl Repository {
                     let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
                     item.closed = *stage == Some(Stage::Done);
                     item.stage = stage.filter(|s| *s != Stage::Done);
-                    item.docked &= !item.closed;
                     item.updated = now;
                 }
                 Edit::Close { id, closed } => {
                     let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
                     item.closed = *closed;
-                    item.docked &= !item.closed;
                     item.updated = now;
+                }
+                Edit::HideLink { id, link } => {
+                    let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
+                    if let Some(at) = item.links.iter().position(|l| l == link) {
+                        item.hide_link(at);
+                    }
                 }
                 // Not a change to the work, so it does not count for the order of the list.
                 Edit::Dock { id, docked } => {
                     let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
-                    item.docked = *docked && !item.closed;
+                    item.docked = *docked;
                 }
             }
             Ok(())
@@ -1377,7 +1420,7 @@ mod tests {
     }
 
     #[test]
-    fn a_docked_item_stays_docked_until_restored_or_closed() {
+    fn a_docked_item_stays_docked_until_restored() {
         let temp = Temp::new();
         let mut repo = temp.repo();
         repo.observe(&session("a", "laptop", "feature/one"))
@@ -1396,28 +1439,53 @@ mod tests {
         assert!(only(&repo).docked && only(&repo).members.len() == 2);
         dock(&mut repo, false);
         assert!(!only(&repo).docked);
-        // Closing undocks, whichever way it is done, and a closed item cannot be docked.
-        for close in [
-            Edit::Close {
-                id: id.clone(),
-                closed: true,
-            },
-            Edit::Stage {
-                id: id.clone(),
-                stage: Some(Stage::Done),
-            },
-        ] {
-            repo.apply(&Edit::Close {
-                id: id.clone(),
-                closed: false,
-            })
-            .unwrap();
-            dock(&mut repo, true);
-            repo.apply(&close).unwrap();
-            assert!(!only(&repo).docked);
-            dock(&mut repo, true);
-            assert!(!only(&repo).docked);
+        // A finished item can be docked like any other, and closing a docked one leaves it.
+        let close = |repo: &mut Repository, closed| {
+            let id = id.clone();
+            repo.apply(&Edit::Close { id, closed }).unwrap();
+        };
+        close(&mut repo, true);
+        dock(&mut repo, true);
+        assert!(only(&temp.repo()).docked && only(&repo).closed);
+        close(&mut repo, false);
+        close(&mut repo, true);
+        assert!(only(&repo).docked);
+    }
+
+    #[test]
+    fn links_agents_give_stay_on_the_item_until_the_user_takes_them_off() {
+        let temp = Temp::new();
+        let mut repo = temp.repo();
+        // Work on a shared branch, placed by its ticket: only the links say where its CI is.
+        let mut record = declaring(session("a", "laptop", "main"), &["PTT-128"], &[]);
+        let address = |id: u64| format!("https://gitlab.example.com/group/app/-/pipelines/{id}");
+        record.response = format!("I started the pipeline: {}", address(1));
+        assert!(repo.observe(&record).unwrap());
+        assert!(only(&repo).branches.is_empty());
+        assert_eq!(only(&repo).links, agent::links(&address(1)));
+        assert!(!repo.observe(&record).unwrap(), "nothing new to store");
+        // A later answer without the address does not take it away.
+        record.response = "Still running.".into();
+        assert!(!repo.observe(&record).unwrap());
+        assert_eq!(only(&temp.repo()).links.len(), 1);
+        // The user does, and repeating it does not bring it back.
+        repo.apply(&Edit::HideLink {
+            id: only(&repo).id.clone(),
+            link: only(&repo).links[0].clone(),
+        })
+        .unwrap();
+        record.response = address(1);
+        assert!(!repo.observe(&record).unwrap());
+        assert!(only(&repo).links.is_empty());
+        // Beyond the limit the oldest makes room, for good: two sessions cannot take turns
+        // pushing each other's out.
+        for id in 2..=MAX_LINKS as u64 + 2 {
+            record.response = address(id);
+            assert!(repo.observe(&record).unwrap());
         }
+        assert_eq!(only(&repo).links.len(), MAX_LINKS);
+        record.response = address(2);
+        assert!(!repo.observe(&record).unwrap());
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! Requests are made by running `curl`, so the terminal carries no HTTP or TLS stack and the
 //! system's certificates and proxy settings apply. Secrets reach `curl` on its standard input,
 //! never on a command line, and only ever go to the host they were configured for.
+use crate::agent::{Link, LinkKind};
 use crate::items::{Branch, Item, Stage};
 use serde::Deserialize;
 use std::{
@@ -270,11 +271,21 @@ pub enum Phase {
     Unknown,
 }
 
+/// A job that failed and may not. Its pipeline can still be running.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pipeline {
     pub id: u64,
     pub status: String,
     pub url: String,
+    /// The branch or tag it runs on, or `refs/merge-requests/<iid>/head`.
+    pub on: String,
+    pub failed: Vec<Job>,
 }
 
 impl Pipeline {
@@ -294,8 +305,13 @@ impl Pipeline {
             _ => Phase::Unknown,
         }
     }
+    /// Running, and already certain to fail.
+    pub fn failing(&self) -> bool {
+        self.phase() == Phase::Active && !self.failed.is_empty()
+    }
     pub fn label(&self) -> &'static str {
         match self.phase() {
+            Phase::Active if self.failing() => "pipeline failing",
             Phase::Active => "pipeline running",
             Phase::Passed => "pipeline passed",
             Phase::Failed => "pipeline failed",
@@ -318,6 +334,8 @@ pub struct Approvals {
 pub struct MergeRequest {
     pub iid: u64,
     pub title: String,
+    /// The branch it merges.
+    pub source: String,
     /// `opened`, `merged`, `closed` or `locked`.
     pub state: String,
     pub draft: bool,
@@ -359,6 +377,58 @@ impl BranchState {
             .filter(|mr| mr.open())
             .filter_map(|mr| mr.pipeline.as_ref())
             .chain(self.pipeline.as_ref())
+    }
+}
+
+/// What a link an agent gave turned out to be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Linked {
+    /// What the merge request merges, or the pipeline runs on.
+    pub branch: Branch,
+    pub state: BranchState,
+}
+
+impl Linked {
+    /// Whether the merge request is named after one of the item's tickets. If so it is the
+    /// item's own whoever linked it; if not it may only have been mentioned.
+    pub fn concerns(&self, item: &Item) -> bool {
+        self.state.merge_requests.iter().any(|mr| {
+            [&mr.source, &mr.title]
+                .into_iter()
+                .flat_map(|text| crate::items::tickets(text))
+                .any(|ticket| item.tickets.contains(&ticket))
+        })
+    }
+
+    /// Whether `known` already covers this: it holds the same merge request or pipeline, or a
+    /// newer pipeline for the same work, or that work is merged.
+    pub fn covered_by(&self, known: &Branch, state: &BranchState) -> bool {
+        if !known.repo.eq_ignore_ascii_case(&self.branch.repo) {
+            return false;
+        }
+        let same = |mr: &MergeRequest| state.merge_requests.iter().any(|m| m.iid == mr.iid);
+        if self.state.merge_requests.iter().any(same) {
+            return true;
+        }
+        let Some(pipeline) = &self.state.pipeline else {
+            return false;
+        };
+        let on = self.branch.branch.as_str();
+        let own = |mr: &MergeRequest| {
+            mr.source == on
+                || on
+                    .strip_prefix("refs/merge-requests/")
+                    .and_then(|rest| rest.split('/').next())
+                    .is_some_and(|iid| iid.parse() == Ok(mr.iid))
+        };
+        let newer = |p: &Pipeline| p.id >= pipeline.id;
+        state.merge_requests.iter().any(|mr| {
+            mr.pipeline.as_ref().is_some_and(|p| p.id == pipeline.id)
+                || own(mr) && (!mr.open() || mr.pipeline.as_ref().is_some_and(newer))
+        }) || state
+            .pipeline
+            .as_ref()
+            .is_some_and(|p| p.id == pipeline.id || known.branch == on && newer(p))
     }
 }
 
@@ -422,6 +492,8 @@ fn pipeline(value: &serde_json::Value, host: &str) -> Option<Pipeline> {
         id: value["id"].as_u64()?,
         status: text(value, "status", 40),
         url: link(value, "web_url", host),
+        on: text(value, "ref", 256),
+        failed: Vec::new(),
     })
 }
 
@@ -429,6 +501,7 @@ fn merge_request(value: &serde_json::Value, host: &str) -> Option<MergeRequest> 
     Some(MergeRequest {
         iid: value["iid"].as_u64()?,
         title: text(value, "title", 200),
+        source: text(value, "source_branch", 256),
         state: text(value, "state", 20),
         draft: value["draft"].as_bool().unwrap_or(false)
             || value["work_in_progress"].as_bool().unwrap_or(false),
@@ -460,6 +533,13 @@ fn refusal(service: &str, host: &str, status: u16) -> String {
 }
 
 // ---- Asking ----------------------------------------------------------------------------------
+
+/// A project on a configured GitLab.
+struct Project {
+    host: String,
+    api: String,
+    token: Secret,
+}
 
 /// Fetches the state of branches and tickets from the configured services.
 pub struct Poller<T: Transport> {
@@ -501,57 +581,155 @@ impl<T: Transport> Poller<T> {
         serde_json::from_str(&response.body).map_err(|_| 0)
     }
 
-    /// `None` if the branch's repository is not on a configured GitLab.
-    pub fn branch(&mut self, branch: &Branch) -> Option<BranchState> {
-        let (host, path) = branch.repo.split_once('/')?;
+    /// How to ask about a project named `host/path`, or why that is not possible. `None` if
+    /// it is not on a configured GitLab.
+    fn project(&mut self, project: &str) -> Option<Result<Project, String>> {
+        let (host, path) = project.split_once('/')?;
         let gitlab = self
             .config
             .gitlab
             .iter()
             .find(|g| g.host.eq_ignore_ascii_case(host))?
             .clone();
-        let token = match self.secret(&gitlab.token, &gitlab.token_command) {
-            Ok(token) => token,
-            Err(e) => {
-                return Some(BranchState {
-                    error: Some(format!("No token for {host}: {e}")),
-                    ..Default::default()
-                });
+        Some(match self.secret(&gitlab.token, &gitlab.token_command) {
+            Ok(token) => Ok(Project {
+                api: format!("https://{}/api/v4/projects/{}", gitlab.host, encode(path)),
+                host: gitlab.host,
+                token,
+            }),
+            Err(e) => Err(format!("No token for {host}: {e}")),
+        })
+    }
+
+    fn get(&mut self, project: &Project, rest: &str) -> Result<serde_json::Value, u16> {
+        self.json(Request {
+            url: format!("{}{rest}", project.api),
+            bearer: Some(project.token.clone()),
+            basic: None,
+        })
+    }
+
+    /// Why the main request about something failed, for the card.
+    fn refused(&mut self, host: &str, status: u16) -> String {
+        if matches!(status, 401 | 403) {
+            // A token from a command may have been rotated: ask again next time.
+            self.tokens.clear();
+        }
+        if status == 0 {
+            format!("Could not reach GitLab on {host}")
+        } else {
+            refusal("GitLab", host, status)
+        }
+    }
+
+    /// A pipeline as GitLab describes it, with the jobs that failed so far. GitLab itself
+    /// calls it running until the last job is over.
+    fn pipeline(&mut self, project: &Project, value: &serde_json::Value) -> Option<Pipeline> {
+        let mut pipeline = pipeline(value, &project.host)?;
+        if !matches!(pipeline.phase(), Phase::Active | Phase::Failed) {
+            return Some(pipeline);
+        }
+        // Bridges are the jobs that start child pipelines; GitLab lists them separately.
+        for kind in ["jobs", "bridges"] {
+            let rest = format!(
+                "/pipelines/{}/{kind}?scope%5B%5D=failed&per_page=20",
+                pipeline.id
+            );
+            let Ok(jobs) = self.get(project, &rest) else {
+                continue;
+            };
+            for job in jobs.as_array().into_iter().flatten() {
+                if job["allow_failure"].as_bool() != Some(true) {
+                    pipeline.failed.push(Job {
+                        name: text(job, "name", 80),
+                        url: link(job, "web_url", &project.host),
+                    });
+                }
+            }
+        }
+        Some(pipeline)
+    }
+
+    /// Fill in what a list of merge requests leaves out.
+    fn complete(&mut self, project: &Project, mr: &mut MergeRequest, detail: &serde_json::Value) {
+        mr.pipeline = self.pipeline(project, &detail["head_pipeline"]);
+        if let Ok(value) = self.get(project, &format!("/merge_requests/{}/approvals", mr.iid)) {
+            mr.approvals = approvals(&value);
+        }
+    }
+
+    /// Look up what an agent linked. `None` if it is not on a configured GitLab.
+    pub fn link(&mut self, link: &Link) -> Option<Linked> {
+        let mut found = Linked {
+            branch: Branch {
+                repo: link.project.clone(),
+                branch: String::new(),
+            },
+            state: BranchState::default(),
+        };
+        let project = match self.project(&link.project)? {
+            Ok(project) => project,
+            Err(error) => {
+                found.state.error = Some(error);
+                return Some(found);
             }
         };
-        let project = format!("https://{}/api/v4/projects/{}", gitlab.host, encode(path));
-        let get = |poller: &mut Self, rest: String| {
-            poller.json(Request {
-                url: format!("{project}{rest}"),
-                bearer: Some(token.clone()),
-                basic: None,
-            })
+        let resource = match link.kind {
+            LinkKind::MergeRequest => "merge_requests",
+            LinkKind::Pipeline => "pipelines",
         };
-        let name = encode(&branch.branch);
-        let list = format!(
-            "/merge_requests?source_branch={name}&state=all&order_by=updated_at&sort=desc&per_page=10"
-        );
-        let listed = match get(self, list) {
-            Ok(listed) => listed,
+        let value = match self.get(&project, &format!("/{resource}/{}", link.id)) {
+            Ok(value) => value,
             Err(status) => {
-                if matches!(status, 401 | 403) {
-                    // A token from a command may have been rotated: ask again next time.
-                    self.tokens.clear();
+                found.state.error = Some(self.refused(&project.host, status));
+                return Some(found);
+            }
+        };
+        match link.kind {
+            LinkKind::MergeRequest => {
+                let mut mr = merge_request(&value, &project.host)?;
+                found.branch.branch = mr.source.clone();
+                if mr.open() {
+                    self.complete(&project, &mut mr, &value);
                 }
-                let error = if status == 0 {
-                    format!("Could not reach GitLab on {host}")
-                } else {
-                    refusal("GitLab", host, status)
-                };
+                found.state.merge_requests.push(mr);
+            }
+            LinkKind::Pipeline => {
+                let pipeline = self.pipeline(&project, &value)?;
+                found.branch.branch = pipeline.on.clone();
+                found.state.pipeline = Some(pipeline);
+            }
+        }
+        Some(found)
+    }
+
+    /// `None` if the branch's repository is not on a configured GitLab.
+    pub fn branch(&mut self, branch: &Branch) -> Option<BranchState> {
+        let project = match self.project(&branch.repo)? {
+            Ok(project) => project,
+            Err(error) => {
                 return Some(BranchState {
                     error: Some(error),
                     ..Default::default()
                 });
             }
         };
+        let name = encode(&branch.branch);
+        let list = format!(
+            "/merge_requests?source_branch={name}&state=all&order_by=updated_at&sort=desc&per_page=10"
+        );
+        let listed = match self.get(&project, &list) {
+            Ok(listed) => listed,
+            Err(status) => {
+                return Some(BranchState {
+                    error: Some(self.refused(&project.host, status)),
+                    ..Default::default()
+                });
+            }
+        };
         let mut state = BranchState::default();
         for value in listed.as_array().into_iter().flatten() {
-            if let Some(mr) = merge_request(value, &gitlab.host) {
+            if let Some(mr) = merge_request(value, &project.host) {
                 state.merge_requests.push(mr);
             }
         }
@@ -573,20 +751,16 @@ impl<T: Transport> Poller<T> {
         {
             open += 1;
             // The list leaves the pipeline out; the single resource has it.
-            if let Ok(detail) = get(self, format!("/merge_requests/{}", mr.iid)) {
-                mr.pipeline = pipeline(&detail["head_pipeline"], &gitlab.host);
-            }
-            if let Ok(value) = get(self, format!("/merge_requests/{}/approvals", mr.iid)) {
-                mr.approvals = approvals(&value);
-            }
+            let detail = self.get(&project, &format!("/merge_requests/{}", mr.iid));
+            self.complete(&project, mr, &detail.unwrap_or_default());
         }
         if open == 0
-            && let Ok(latest) = get(self, format!("/pipelines?ref={name}&per_page=1"))
+            && let Ok(latest) = self.get(&project, &format!("/pipelines?ref={name}&per_page=1"))
         {
             state.pipeline = latest
                 .as_array()
                 .and_then(|list| list.first())
-                .and_then(|value| pipeline(value, &gitlab.host));
+                .and_then(|value| self.pipeline(&project, value));
         }
         Some(state)
     }
@@ -694,12 +868,14 @@ fn run_token_command(command: &str) -> io::Result<String> {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Target {
     Branch(Branch),
+    Link(Link),
     Ticket(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Update {
     Branch(Branch, BranchState),
+    Link(Link, Linked),
     Ticket(String, TicketState),
     /// The services file could not be used, or (`None`) can be again.
     Problem(Option<String>),
@@ -797,6 +973,19 @@ fn watch(
                         emit(Update::Branch(branch.clone(), state));
                     }
                 }
+                Target::Link(link) => {
+                    if let Some(linked) = poller.link(link) {
+                        // A pipeline that is over stays as it is, unless a job is retried.
+                        wait = match (link.kind, &linked.state) {
+                            (_, state) if state.pipelines().any(|p| p.phase() == Phase::Active) => {
+                                RUNNING
+                            }
+                            (LinkKind::Pipeline, state) if state.error.is_none() => IDLE,
+                            _ => wait,
+                        };
+                        emit(Update::Link(link.clone(), linked));
+                    }
+                }
                 Target::Ticket(key) => {
                     if let Some(state) = poller.ticket(key) {
                         emit(Update::Ticket(key.clone(), state));
@@ -888,6 +1077,18 @@ mod tests {
                     r#"{"iid":482,"head_pipeline":{"id":48211,"status":"running",
                         "web_url":"https://gitlab.example.com/group/sub/app/-/pipelines/48211"}}"#,
                 ),
+                (
+                    "/pipelines/48211/jobs?scope%5B%5D=failed",
+                    200,
+                    r#"[{"name":"lint","allow_failure":false,
+                         "web_url":"https://gitlab.example.com/group/sub/app/-/jobs/9"},
+                        {"name":"flaky","allow_failure":true}]"#,
+                ),
+                (
+                    "/pipelines/48211/bridges?scope%5B%5D=failed",
+                    200,
+                    r#"[{"name":"deploy-child","allow_failure":false}]"#,
+                ),
             ],
         );
         let target = branch("gitlab.example.com/group/sub/app", "feature/PTT-128 a&b");
@@ -901,7 +1102,16 @@ mod tests {
         );
         let open = &state.merge_requests[0];
         assert!(open.open() && !open.draft && !open.threads_resolved && !open.approved());
-        assert_eq!(open.pipeline.as_ref().unwrap().phase(), Phase::Active);
+        // Still running, but already known to fail. A job that may fail does not count.
+        let running = open.pipeline.as_ref().unwrap();
+        assert_eq!(running.phase(), Phase::Active);
+        assert!(running.failing() && running.label() == "pipeline failing");
+        let failed: Vec<_> = running.failed.iter().map(|j| j.name.as_str()).collect();
+        assert_eq!(failed, ["lint", "deploy-child"]);
+        assert_eq!(
+            running.failed[0].url,
+            "https://gitlab.example.com/group/sub/app/-/jobs/9"
+        );
         assert_eq!(
             open.approvals,
             Some(Approvals {
@@ -919,7 +1129,7 @@ mod tests {
         let asked = asked.lock().unwrap();
         assert_eq!(
             asked.len(),
-            3,
+            5,
             "no branch pipeline lookup while a merge request is open"
         );
         // The project path and branch cannot add path segments or parameters.
@@ -946,6 +1156,9 @@ mod tests {
                     200,
                     r#"[{"id":7,"status":"failed","web_url":"https://gitlab.example.com/p/7"}]"#,
                 ),
+                // The jobs are extra: not getting them does not cost the pipeline's state.
+                ("/pipelines/7/jobs", 500, "{}"),
+                ("/pipelines/7/bridges", 0, ""),
             ],
         );
         let state = poller
@@ -953,6 +1166,96 @@ mod tests {
             .unwrap();
         assert!(state.merge_requests.is_empty());
         assert_eq!(state.pipelines().next().unwrap().phase(), Phase::Failed);
+    }
+
+    #[test]
+    fn links_are_looked_up_whatever_branch_they_are_on() {
+        let links = crate::agent::links(
+            "Started https://gitlab.example.com/group/deploy/-/pipelines/31 for \
+             https://gitlab.example.com/group/app/-/merge_requests/482, unlike \
+             https://gitlab.com/other/app/-/pipelines/5",
+        );
+        let (mut poller, asked) = scripted(
+            GITLAB,
+            vec![
+                (
+                    "/projects/group%2Fdeploy/pipelines/31",
+                    200,
+                    r#"{"id":31,"status":"success","ref":"main",
+                        "web_url":"https://gitlab.example.com/group/deploy/-/pipelines/31"}"#,
+                ),
+                (
+                    "/merge_requests/482/approvals",
+                    200,
+                    r#"{"approved_by":[]}"#,
+                ),
+                (
+                    "/projects/group%2Fapp/merge_requests/482",
+                    200,
+                    r#"{"iid":482,"title":"Add screen","state":"opened",
+                        "source_branch":"feature/PTT-128",
+                        "head_pipeline":{"id":30,"status":"success",
+                                         "ref":"refs/merge-requests/482/head"}}"#,
+                ),
+                ("/pipelines/99", 404, "{}"),
+            ],
+        );
+        let pipeline = poller.link(&links[0]).unwrap();
+        assert_eq!(
+            pipeline.branch,
+            branch("gitlab.example.com/group/deploy", "main")
+        );
+        assert_eq!(
+            pipeline.state.pipeline.as_ref().unwrap().phase(),
+            Phase::Passed
+        );
+        let mr = poller.link(&links[1]).unwrap();
+        assert_eq!(mr.branch.branch, "feature/PTT-128");
+        assert!(mr.state.merge_requests[0].open());
+        assert_eq!(mr.state.pipelines().next().unwrap().id, 30);
+        let count = asked.lock().unwrap().len();
+        assert_eq!(poller.link(&links[2]), None, "no token for that host");
+        assert_eq!(asked.lock().unwrap().len(), count);
+        // One that cannot be read says so.
+        let mut gone = links[1].clone();
+        (gone.kind, gone.id) = (LinkKind::Pipeline, 99);
+        let gone = poller.link(&gone).unwrap().state.error.unwrap();
+        assert!(gone.starts_with("Not found on gitlab.example.com"));
+
+        // An item owns a merge request that carries its ticket, not any one mentioned.
+        let item = |ticket: &str| Item {
+            tickets: vec![ticket.into()],
+            ..Item::default()
+        };
+        assert!(mr.concerns(&item("PTT-128")) && !mr.concerns(&item("PTT-1")));
+
+        // What the branch shows already, or has a newer pipeline for, is not shown twice.
+        let on = |on: &str, id: u64| Linked {
+            branch: branch("GitLab.example.com/group/app", on),
+            state: BranchState {
+                pipeline: Some(Pipeline {
+                    id,
+                    on: on.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        };
+        let own = branch("gitlab.example.com/group/app", "feature/PTT-128");
+        assert!(mr.covered_by(&own, &mr.state));
+        for (linked, covered) in [
+            (on("feature/PTT-128", 29), true),
+            (on("refs/merge-requests/482/head", 30), true),
+            (on("feature/PTT-128", 31), false),
+            (on("main", 29), false),
+        ] {
+            assert_eq!(linked.covered_by(&own, &mr.state), covered, "{linked:?}");
+        }
+        let mut merged = mr.state.clone();
+        merged.merge_requests[0].state = "merged".into();
+        assert!(on("feature/PTT-128", 31).covered_by(&own, &merged));
+        assert!(on("main", 29).covered_by(&branch(&own.repo, "main"), &on("main", 30).state));
+        assert!(!on("main", 29).covered_by(&own, &on("main", 30).state));
     }
 
     #[test]
@@ -1101,6 +1404,7 @@ mod tests {
         let mr = |state: &str, draft: bool| MergeRequest {
             iid: 1,
             title: String::new(),
+            source: String::new(),
             state: state.into(),
             draft,
             url: String::new(),

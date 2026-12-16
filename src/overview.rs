@@ -290,6 +290,7 @@ pub struct Overview {
     /// What GitLab and JIRA last said about the items' branches and tickets.
     observed_branches:
         std::collections::BTreeMap<potty::items::Branch, potty::services::BranchState>,
+    observed_links: std::collections::BTreeMap<potty::agent::Link, potty::services::Linked>,
     observed_tickets: std::collections::BTreeMap<String, potty::services::TicketState>,
     /// Finished pipelines that idle sessions wait for, offered to the user to pass on.
     pub nudges: Vec<potty::nudge::Nudge>,
@@ -378,16 +379,64 @@ impl Overview {
             .unzip();
         self.observed_branches
             .retain(|branch, _| branches.iter().any(|owned| owned.contains(branch)));
+        self.observed_links.retain(|link, _| {
+            let mut all = items.iter().flat_map(|snapshot| snapshot.items.values());
+            all.any(|item| item.links.contains(link))
+        });
         self.observed_tickets
             .retain(|ticket, _| tickets.iter().any(|owned| owned.contains(ticket)));
         self.items = items;
     }
 
-    /// What is observed for an item's branches, for those that have been asked about.
-    pub fn observed_for(&self, item: &potty::items::Item) -> Vec<&potty::services::BranchState> {
-        item.branches
+    /// What is observed for an item: its branches, then whatever else its agents linked that
+    /// the branches and newer links do not cover already.
+    fn observed_for(&self, item: &potty::items::Item) -> Vec<Observed> {
+        let mut found: Vec<Observed> = item
+            .branches
             .iter()
-            .filter_map(|branch| self.observed_branches.get(branch))
+            .filter_map(|branch| self.observed_branches.get_key_value(branch))
+            .map(|(branch, state)| Observed {
+                branch: branch.clone(),
+                state: state.clone(),
+                link: None,
+                certain: true,
+            })
+            .collect();
+        for link in item.links.iter().rev() {
+            let Some((link, linked)) = self.observed_links.get_key_value(link) else {
+                continue;
+            };
+            if found
+                .iter()
+                .any(|known| linked.covered_by(&known.branch, &known.state))
+            {
+                continue;
+            }
+            // Links come in no particular order: this one may cover an earlier one.
+            found.retain(|known| {
+                known.link.as_ref().is_none_or(|link| {
+                    !self.observed_links[link].covered_by(&linked.branch, &linked.state)
+                })
+            });
+            found.push(Observed {
+                branch: linked.branch.clone(),
+                state: linked.state.clone(),
+                link: Some(link.clone()),
+                certain: linked.concerns(item),
+            });
+        }
+        found
+    }
+
+    /// Everything an item's agents linked, whether or not it is still current.
+    pub fn observed_links_for(
+        &self,
+        item: &potty::items::Item,
+    ) -> Vec<(&potty::items::Branch, &potty::services::BranchState)> {
+        item.links
+            .iter()
+            .filter_map(|link| self.observed_links.get(link))
+            .map(|linked| (&linked.branch, &linked.state))
             .collect()
     }
 
@@ -450,6 +499,9 @@ impl Overview {
         match update {
             Update::Branch(branch, state) => {
                 self.observed_branches.insert(branch, state);
+            }
+            Update::Link(link, linked) => {
+                self.observed_links.insert(link, linked);
             }
             Update::Ticket(ticket, state) => {
                 self.observed_tickets.insert(ticket, state);
@@ -800,7 +852,9 @@ impl Overview {
                     }
                     if self.items.is_some() {
                         ui.checkbox(&mut self.show_closed, "Show closed items");
-                        if !(self.observed_branches.is_empty() && self.observed_tickets.is_empty())
+                        if !(self.observed_branches.is_empty()
+                            && self.observed_links.is_empty()
+                            && self.observed_tickets.is_empty())
                             && ui.button("Refresh GitLab and JIRA").clicked()
                         {
                             self.actions.push(OverviewAction::RefreshObserved);
@@ -1237,6 +1291,12 @@ impl Overview {
         self.search.clear();
         self.filter = Filter::All;
         self.collapsed_items.remove(id);
+        // Restored, a closed item without a live session would otherwise vanish.
+        self.show_closed |= self
+            .items
+            .as_ref()
+            .and_then(|s| s.items.get(id))
+            .is_some_and(|item| item.closed);
         self.reveal_work_item = Some(id.to_owned());
     }
 
@@ -2037,13 +2097,15 @@ impl Overview {
                 None => unassigned.push(index),
             }
         }
-        // The pane that just took focus must not stay hidden inside a collapsed item.
+        // Folding is the user's choice, so a pane taking focus does not undo it: the folded
+        // card is scrolled to and outlined in place of the session.
         if let Some(index) = reveal
             .as_ref()
             .and_then(|key| records.iter().position(|r| &r.key() == key))
             && let Some((id, _)) = groups.iter().find(|(_, rows)| rows.contains(&index))
+            && self.collapsed_items.contains(*id)
         {
-            self.collapsed_items.remove(*id);
+            self.reveal_work_item = Some((*id).to_owned());
         }
         // Items with live sessions keep the session order; the rest follow, newest first. A
         // closed item stays listed for as long as one of its sessions is.
@@ -2122,7 +2184,8 @@ impl Overview {
         let waiting = if item.closed {
             None
         } else {
-            waiting_on(&observed)
+            let states: Vec<_> = observed.iter().map(|o| &o.state).collect();
+            waiting_on(&states)
         };
         let offers = |outcome| {
             live.iter().any(|record| {
@@ -2151,6 +2214,8 @@ impl Overview {
             (label, color)
         } else if has(State::Working) {
             ("Agent working", chrome_accent())
+        } else if item.closed {
+            ("Done", WorkState::Finished.color())
         } else if let Some(waiting) = waiting {
             // With no agent busy, what the services show says more than "response ready".
             waiting
@@ -2181,7 +2246,20 @@ impl Overview {
         let collapsed = self.collapsed_items.contains(&item.id);
         let observed = self.observed_for(item);
         let (ball, ball_color) = self.ball(item, live);
-        let stage = potty::services::stage(item, observed.iter().copied());
+        // A merge request an agent only mentioned can be somebody else's, so it does not finish
+        // the item by being merged.
+        let stage = potty::services::stage(
+            item,
+            observed
+                .iter()
+                .filter(|o| o.certain || o.state.merge_requests.iter().any(|mr| mr.open()))
+                .map(|o| &o.state),
+        );
+        let focused = collapsed
+            && self.focused_pane.is_some()
+            && live
+                .iter()
+                .any(|r| self.locations.get(&r.key()).copied() == self.focused_pane);
         let sessions = live.iter().filter(|r| r.parent.is_none()).count();
         let mut editor = self
             .item_editor
@@ -2300,15 +2378,15 @@ impl Overview {
                         .small()
                         .color(chrome_muted()),
                     );
-                    for (branch, state) in item.branches.iter().zip(
-                        item.branches
-                            .iter()
-                            .map(|branch| self.observed_branches.get(branch)),
-                    ) {
-                        let Some(state) = state else {
-                            continue;
-                        };
-                        observed_lines(ui, branch, state);
+                    for seen in &observed {
+                        if observed_lines(ui, seen)
+                            && let Some(link) = &seen.link
+                        {
+                            edit = Some(Edit::HideLink {
+                                id: item.id.clone(),
+                                link: link.clone(),
+                            });
+                        }
                     }
                     for record in live {
                         // A finished pipeline this session waits for: pass it on, or not.
@@ -2351,6 +2429,16 @@ impl Overview {
                             } else {
                                 format!("{line}\n{}", wait.target)
                             };
+                            if wait.target.starts_with("https://")
+                                && potty::contexts::link_valid(&wait.target)
+                            {
+                                let text = egui::RichText::new(line)
+                                    .small()
+                                    .color(crate::chrome_blue());
+                                ui.add(egui::Hyperlink::from_label_and_url(text, &wait.target))
+                                    .on_hover_text(hover);
+                                continue;
+                            }
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(line).small().color(chrome_muted()),
@@ -2471,10 +2559,9 @@ impl Overview {
                             }
                         });
                         let height = ui.spacing().interact_size.y;
-                        if !item.closed
-                            && dock_icon_button(ui, true, "work item", height)
-                                .on_hover_text("Dock this work item with its sessions")
-                                .clicked()
+                        if dock_icon_button(ui, true, "work item", height)
+                            .on_hover_text("Dock this work item with its sessions")
+                            .clicked()
                         {
                             edit = Some(Edit::Dock {
                                 id: item.id.clone(),
@@ -2507,6 +2594,14 @@ impl Overview {
             fill,
             egui::Shape::rect_filled(card.response.rect, 4, crate::chrome_surface()),
         );
+        if focused {
+            ui.painter().rect_stroke(
+                card.response.rect,
+                4,
+                active_item_stroke(),
+                egui::StrokeKind::Inside,
+            );
+        }
         if let Some(editor) = editor.filter(|_| !stop_editing) {
             self.item_editor = Some(editor);
         }
@@ -2857,6 +2952,19 @@ fn wait_line(record: &potty::agent::Record, wait: &potty::agent::Wait) -> String
     line
 }
 
+/// How many failed jobs of a pipeline are named on the card.
+const FAILED_JOBS: usize = 4;
+
+/// One thing observed for a work item.
+struct Observed {
+    branch: potty::items::Branch,
+    state: potty::services::BranchState,
+    /// Known only because an agent gave this address.
+    link: Option<potty::agent::Link>,
+    /// Certainly the item's own, not just something an agent mentioned.
+    certain: bool,
+}
+
 /// What an item is waiting for according to its merge requests and pipelines, most urgent
 /// first, or `None` if they say nothing.
 fn waiting_on(observed: &[&potty::services::BranchState]) -> Option<(&'static str, egui::Color32)> {
@@ -2876,6 +2984,12 @@ fn waiting_on(observed: &[&potty::services::BranchState]) -> Option<(&'static st
     let mut reviewed = open().filter(|mr| !mr.draft).peekable();
     Some(if pipeline(Phase::Failed) {
         ("CI failed", chrome_error())
+    } else if observed
+        .iter()
+        .flat_map(|state| state.pipelines())
+        .any(|p| p.failing())
+    {
+        ("CI failing", chrome_error())
     } else if pipeline(Phase::Active) {
         ("Waiting on CI", crate::chrome_blue())
     } else if open().any(|mr| mr.conflicts) {
@@ -2891,7 +3005,8 @@ fn waiting_on(observed: &[&potty::services::BranchState]) -> Option<(&'static st
     })
 }
 
-/// The facts about one merge request that decide what happens next, in reading order.
+/// The facts about one merge request that decide what happens next, in reading order. Its
+/// pipeline is shown before them, with a link of its own.
 fn merge_request_detail(mr: &potty::services::MergeRequest) -> String {
     if !mr.open() {
         return mr.state.clone();
@@ -2900,12 +3015,9 @@ fn merge_request_detail(mr: &potty::services::MergeRequest) -> String {
     if mr.draft {
         parts.push("draft".to_owned());
     }
-    parts.push(
-        mr.pipeline
-            .as_ref()
-            .map_or("no pipeline", |p| p.label())
-            .to_owned(),
-    );
+    if mr.pipeline.is_none() {
+        parts.push("no pipeline".to_owned());
+    }
     match &mr.approvals {
         Some(a) if a.required > 0 => {
             parts.push(format!(
@@ -2929,32 +3041,88 @@ fn merge_request_detail(mr: &potty::services::MergeRequest) -> String {
 }
 
 /// One line per merge request of a branch that is open or merged; without an open one, the
-/// branch's own pipeline. A failure to ask is shown in their place.
-fn observed_lines(
-    ui: &mut egui::Ui,
-    branch: &potty::items::Branch,
-    state: &potty::services::BranchState,
-) {
-    use potty::services::Phase;
+/// branch's own pipeline. Failed jobs follow on a line of their own. A failure to ask is shown
+/// in their place. Returns whether the user asked to stop showing this.
+fn observed_lines(ui: &mut egui::Ui, seen: &Observed) -> bool {
+    use potty::services::{Phase, Pipeline};
+    let Observed {
+        branch,
+        state,
+        link: linked,
+        ..
+    } = seen;
     let small = |text: String, color| egui::RichText::new(text).small().color(color);
-    let link = |ui: &mut egui::Ui, text: String, url: &str| {
+    let hide = std::cell::Cell::new(false);
+    // Only what an agent linked can be taken off; a branch belongs to the item.
+    let removable = |response: egui::Response| {
+        if linked.is_none() {
+            return;
+        }
+        response
+            .on_hover_text("Linked by an agent. Right-click to stop showing it.")
+            .context_menu(|ui| {
+                if ui.button("Stop showing this").clicked() {
+                    hide.set(true);
+                    ui.close();
+                }
+            });
+    };
+    let link = |ui: &mut egui::Ui, text: String, url: &str, color| {
         if url.is_empty() {
-            ui.label(small(text, crate::chrome_blue()))
+            ui.label(small(text, color))
         } else {
-            ui.add(egui::Hyperlink::from_label_and_url(
-                small(text, crate::chrome_blue()),
-                url,
-            ))
+            ui.add(egui::Hyperlink::from_label_and_url(small(text, color), url))
         }
     };
-    let tone = |pipeline: Option<&potty::services::Pipeline>| match pipeline.map(|p| p.phase()) {
-        Some(Phase::Failed) => chrome_error(),
-        _ => chrome_muted(),
+    let tone = |pipeline: &Pipeline| match pipeline.phase() {
+        Phase::Failed => chrome_error(),
+        _ if pipeline.failing() => chrome_error(),
+        Phase::Passed => WorkState::Finished.color(),
+        Phase::Manual => chrome_warn(),
+        _ => crate::chrome_blue(),
+    };
+    let failed_jobs = |ui: &mut egui::Ui, pipeline: &Pipeline| {
+        if pipeline.failed.is_empty() {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(small("failed:".into(), chrome_muted()));
+            for job in pipeline.failed.iter().take(FAILED_JOBS) {
+                link(ui, job.name.clone(), &job.url, chrome_error());
+            }
+            if let Some(more) = pipeline
+                .failed
+                .len()
+                .checked_sub(FAILED_JOBS)
+                .filter(|n| *n > 0)
+            {
+                ui.label(small(format!("and {more} more"), chrome_muted()));
+            }
+        });
     };
     if let Some(error) = &state.error {
-        ui.add(egui::Label::new(small(error.clone(), chrome_error())).truncate())
-            .on_hover_text(format!("{} in {}: {error}", branch.branch, branch.repo));
-        return;
+        let name = match linked {
+            Some(link) => match link.kind {
+                potty::agent::LinkKind::MergeRequest => format!("!{}: ", link.id),
+                potty::agent::LinkKind::Pipeline => format!("#{}: ", link.id),
+            },
+            None => String::new(),
+        };
+        let place = if branch.branch.is_empty() {
+            branch.repo.clone()
+        } else {
+            format!("{} in {}", branch.branch, branch.repo)
+        };
+        removable(
+            ui.add(
+                egui::Label::new(small(format!("{name}{error}"), chrome_error()))
+                    .sense(egui::Sense::click())
+                    .truncate(),
+            )
+            .on_hover_text(format!("{place}: {error}")),
+        );
+        return hide.get();
     }
     let shown = state
         .merge_requests
@@ -2964,25 +3132,43 @@ fn observed_lines(
     for mr in shown {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            link(ui, format!("!{}", mr.iid), &mr.url).on_hover_text(&mr.title);
+            removable(
+                link(ui, format!("!{}", mr.iid), &mr.url, crate::chrome_blue())
+                    .on_hover_text(&mr.title),
+            );
+            let pipeline = mr.pipeline.as_ref().filter(|_| mr.open());
+            if let Some(pipeline) = pipeline {
+                link(ui, pipeline.label().into(), &pipeline.url, tone(pipeline))
+                    .on_hover_text(format!("Pipeline #{}", pipeline.id));
+            }
             let detail = merge_request_detail(mr);
-            ui.add(egui::Label::new(small(detail.clone(), tone(mr.pipeline.as_ref()))).truncate())
+            ui.add(egui::Label::new(small(detail.clone(), chrome_muted())).truncate())
                 .on_hover_text(format!("{}\n{detail}", mr.title));
         });
+        if let Some(pipeline) = mr.pipeline.as_ref().filter(|_| mr.open()) {
+            failed_jobs(ui, pipeline);
+        }
     }
     if let Some(pipeline) = &state.pipeline {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            link(ui, format!("#{}", pipeline.id), &pipeline.url);
-            ui.add(
-                egui::Label::new(small(
-                    format!("{} on {}", pipeline.label(), branch.branch),
-                    tone(Some(pipeline)),
-                ))
-                .truncate(),
-            );
+            removable(link(
+                ui,
+                format!("#{}", pipeline.id),
+                &pipeline.url,
+                crate::chrome_blue(),
+            ));
+            link(ui, pipeline.label().into(), &pipeline.url, tone(pipeline));
+            let on = match branch.branch.strip_prefix("refs/merge-requests/") {
+                Some(rest) => format!("on !{}", rest.split('/').next().unwrap_or_default()),
+                None => format!("on {}", branch.branch),
+            };
+            ui.add(egui::Label::new(small(on, chrome_muted())).truncate())
+                .on_hover_text(format!("{} in {}", branch.branch, branch.repo));
         });
+        failed_jobs(ui, pipeline);
     }
+    hide.get()
 }
 
 /// The dock (down) or restore (up) control for `what`. `height` is that of the row it is in.
@@ -3737,11 +3923,12 @@ mod tests {
                 id: 7,
                 status: "success".into(),
                 url: "https://gitlab.example.com/group/app/-/pipelines/7".into(),
+                ..Default::default()
             }),
             ..Default::default()
         };
         let mut tracker = potty::nudge::Tracker::default();
-        let nudge = tracker.check(&record, &[(&branch, &state)]).unwrap();
+        let nudge = tracker.check(&record, &[(&branch, &state)], &[]).unwrap();
         let mut snapshot = Snapshot::default();
         snapshot.items.insert(
             "one".into(),
@@ -3783,7 +3970,7 @@ mod tests {
         let item = &overview.items.as_ref().unwrap().items["one"];
         assert!(
             tracker
-                .check(&record, &overview.observed_branches_for(item))
+                .check(&record, &overview.observed_branches_for(item), &[])
                 .is_none(),
             "do not generate a duplicate offer"
         );
@@ -4448,6 +4635,28 @@ mod tests {
         shown(&mut overview);
         assert!(overview.reveal_work_item.is_none(), "scrolled to and done");
 
+        // A closed item is docked the same way. Restored without any session left, it is
+        // listed with the closed items and not lost.
+        let item = snapshot.items.get_mut("one").unwrap();
+        item.closed = true;
+        overview.set_items(Some(snapshot.clone()));
+        overview.store.records.get_mut(&b).unwrap().state = State::ResponseReady;
+        assert_eq!(controls(&shown(&mut overview), true).len(), 1);
+        let item = snapshot.items.get_mut("one").unwrap();
+        let members = std::mem::take(&mut item.members);
+        item.docked = true;
+        overview.set_items(Some(snapshot.clone()));
+        let output = shown(&mut overview);
+        assert!(text(&output, "Done").is_some());
+        click(&mut overview, controls(&output, false)[0]);
+        overview.actions.clear();
+        snapshot.items.get_mut("one").unwrap().docked = false;
+        overview.set_items(Some(snapshot.clone()));
+        assert!(text(&shown(&mut overview), "New dashboard").is_some());
+        let item = snapshot.items.get_mut("one").unwrap();
+        (item.closed, item.members) = (false, members);
+        overview.set_items(Some(snapshot.clone()));
+
         // A session docked before it joined the item is listed with the item all the same, and
         // its saved context does not stand in for it in the dock.
         let mut contexts = potty::contexts::Snapshot::default();
@@ -4774,10 +4983,28 @@ mod tests {
         let output = shown(&mut overview);
         assert!(find(&output, "Task a").is_none() && find(&output, "Task c").is_none());
         assert!(find(&output, "Task u").is_some() && find(&output, "Rename").is_some());
-        // A session taking focus in a folded item unfolds it.
+        // Folding is the user's choice: a session taking focus in a folded item leaves it
+        // folded, and the card is outlined in the session's place.
+        let outlined = |output: &egui::FullOutput| {
+            let title = find(output, "New dashboard").unwrap();
+            output.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Rect(r) => {
+                    r.stroke == active_item_stroke() && r.rect.contains_rect(title)
+                }
+                _ => false,
+            })
+        };
+        assert!(!outlined(&output));
         overview.sync_focus(1);
         let output = shown(&mut overview);
-        assert!(find(&output, "Task a").is_some());
+        assert!(find(&output, "Task a").is_none() && outlined(&output));
+        assert!(overview.reveal_work_item.is_none() && !overview.reveal_focus);
+        // Nor does moving on to a session elsewhere change it.
+        overview.sync_focus(4);
+        assert!(find(&shown(&mut overview), "Task a").is_none());
+        click(&mut overview, "New dashboard");
+        let output = shown(&mut overview);
+        assert!(find(&output, "Task a").is_some() && !outlined(&output));
 
         // The card's actions and the session's item menu ask for edits; they do not apply them.
         overview.actions.clear();
@@ -4836,11 +5063,13 @@ mod tests {
                 id: 48211,
                 status: status.into(),
                 url: "https://gitlab.example.com/group/app/-/pipelines/48211".into(),
+                ..Default::default()
             })
         };
         let mr = |status: &str, given: u32, threads_resolved: bool| MergeRequest {
             iid: 482,
             title: "Add overview screen".into(),
+            source: "feature/PTT-128".into(),
             state: "opened".into(),
             draft: false,
             url: "https://gitlab.example.com/group/app/-/merge_requests/482".into(),
@@ -4890,13 +5119,10 @@ mod tests {
             None,
             "a draft waits for nobody"
         );
-        assert_eq!(
-            merge_request_detail(&draft),
-            "draft | pipeline passed | 0 of 2 approvals"
-        );
+        assert_eq!(merge_request_detail(&draft), "draft | 0 of 2 approvals");
         assert_eq!(
             merge_request_detail(&mr("running", 1, false)),
-            "pipeline running | 1 of 2 approvals | open threads"
+            "1 of 2 approvals | open threads"
         );
         let mut merged = mr("success", 2, true);
         merged.state = "merged".into();
@@ -4994,7 +5220,8 @@ mod tests {
             "Waiting on CI",
             "In review | 1 session",
             "!482",
-            "pipeline running | 1 of 2 approvals",
+            "pipeline running",
+            "1 of 2 approvals",
             "PTT-128",
             "In Review",
         ] {
@@ -5035,6 +5262,79 @@ mod tests {
             overview.context_error.is_some(),
             "another error is not cleared"
         );
+
+        // A job has failed while the rest of the pipeline is still running.
+        let mut failing = state(vec![mr("running", 1, true)]);
+        failing.merge_requests[0].pipeline.as_mut().unwrap().failed = ["lint", "e2e"]
+            .map(|name| potty::services::Job {
+                name: name.into(),
+                url: String::new(),
+            })
+            .into();
+        assert_eq!(waits(&failing), Some("CI failing"));
+        overview.observed(Update::Branch(branch.clone(), failing.clone()));
+        let shown = texts(&mut overview);
+        for text in ["CI failing", "pipeline failing", "lint", "e2e"] {
+            assert!(has(&shown, text), "Missing {text} in {shown:?}");
+        }
+
+        // Agents link the same merge request, and a pipeline on no branch of the item.
+        let links = potty::agent::links(
+            "https://gitlab.example.com/group/app/-/merge_requests/482 \
+             https://gitlab.example.com/group/deploy/-/pipelines/9",
+        );
+        snapshot.items.get_mut("one").unwrap().links = links.clone();
+        overview.set_items(Some(snapshot.clone()));
+        overview.observed(Update::Link(
+            links[0].clone(),
+            potty::services::Linked {
+                branch: branch.clone(),
+                state: failing,
+            },
+        ));
+        let mut deploy = pipeline("failed");
+        deploy.as_mut().unwrap().id = 9;
+        overview.observed(Update::Link(
+            links[1].clone(),
+            potty::services::Linked {
+                branch: Branch {
+                    repo: "gitlab.example.com/group/deploy".into(),
+                    branch: "main".into(),
+                },
+                state: BranchState {
+                    pipeline: deploy,
+                    ..Default::default()
+                },
+            },
+        ));
+        let shown = texts(&mut overview);
+        assert_eq!(shown.iter().filter(|t| *t == "!482").count(), 1);
+        for text in ["CI failed", "#9", "pipeline failed", "on main"] {
+            assert!(has(&shown, text), "Missing {text} in {shown:?}");
+        }
+        // A merged one that was only mentioned is shown but does not finish the item.
+        snapshot.items.get_mut("one").unwrap().branches.clear();
+        overview.set_items(Some(snapshot.clone()));
+        let mut other = mr("success", 2, true);
+        other.state = "merged".into();
+        for (source, stage) in [
+            ("fix/other", "In progress | 1 session"),
+            ("feature/PTT-128", "Done | 1 session"),
+        ] {
+            other.source = source.into();
+            overview.observed(Update::Link(
+                links[0].clone(),
+                potty::services::Linked {
+                    branch: branch.clone(),
+                    state: state(vec![other.clone()]),
+                },
+            ));
+            let shown = texts(&mut overview);
+            assert!(has(&shown, stage) && has(&shown, "merged"), "{shown:?}");
+        }
+        snapshot.items.get_mut("one").unwrap().links.clear();
+        overview.set_items(Some(snapshot.clone()));
+        assert!(overview.observed_links.is_empty());
 
         // What was observed goes when its branch leaves every item.
         snapshot.items.get_mut("one").unwrap().branches.clear();

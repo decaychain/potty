@@ -200,6 +200,83 @@ pub fn excerpt(s: &str, max: usize) -> String {
         .collect()
 }
 
+/// How much of a prompt or response a record keeps, in characters.
+const EXCERPT: usize = 1600;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkKind {
+    MergeRequest,
+    Pipeline,
+}
+
+/// A GitLab merge request or pipeline an agent gave the address of. That it concerns the
+/// agent's work is a claim; its state is asked of GitLab like any other.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Link {
+    /// `host/path`, as in a repository's origin.
+    pub project: String,
+    pub kind: LinkKind,
+    pub id: u64,
+}
+
+impl Link {
+    /// Per report. An agent that lists more is describing a project, not its own work.
+    pub const MAX: usize = 4;
+
+    pub fn valid(&self) -> bool {
+        let name = |s: &str| {
+            !s.is_empty()
+                && s != "."
+                && s != ".."
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        };
+        self.id > 0
+            && self.project.len() <= 512
+            && self.project.contains('/')
+            && self.project.split('/').all(name)
+    }
+}
+
+/// The merge request and pipeline addresses in `text`, in order.
+pub fn links(text: &str) -> Vec<Link> {
+    const SCHEME: &str = "https://";
+    let mut found = Vec::new();
+    for (at, _) in text.match_indices(SCHEME) {
+        let rest = &text[at + SCHEME.len()..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '/' | '.' | '_' | '-'))
+            .unwrap_or(rest.len());
+        let Some((project, resource)) = rest[..end].split_once("/-/") else {
+            continue;
+        };
+        let mut parts = resource.split('/');
+        let kind = match parts.next() {
+            Some("merge_requests") => LinkKind::MergeRequest,
+            Some("pipelines") => LinkKind::Pipeline,
+            _ => continue,
+        };
+        // The address may end a sentence.
+        let id = parts.next().unwrap_or_default();
+        let Ok(id) = id.trim_end_matches(['.', '_', '-']).parse() else {
+            continue;
+        };
+        let Some((host, path)) = project.split_once('/') else {
+            continue;
+        };
+        let link = Link {
+            project: format!("{}/{path}", host.to_ascii_lowercase()),
+            kind,
+            id,
+        };
+        if link.valid() && !found.contains(&link) {
+            found.push(link);
+        }
+    }
+    found
+}
+
 /// A turn-end snapshot, not a process liveness check. No commands or task output are retained.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Background {
@@ -327,6 +404,9 @@ pub struct Record {
     pub response: String,
     #[serde(default)]
     pub response_at: u64,
+    /// Found in the whole response, of which `response` may be only the beginning.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
     pub briefing: Option<Briefing>,
     #[serde(default)]
     pub briefing_at: u64,
@@ -390,6 +470,31 @@ impl Record {
             _ => &[],
         }
     }
+    /// The merge requests and pipelines the agent last gave the address of, what it waits for
+    /// first. `response` is searched too, for reports from a helper that predates `links`.
+    pub fn mentioned(&self) -> Vec<Link> {
+        let mut response = self.response.as_str();
+        if response.chars().count() >= EXCERPT {
+            // A number cut short names another pipeline.
+            response = response
+                .rsplit_once(char::is_whitespace)
+                .map_or("", |(whole, _)| whole);
+        }
+        let waits = self.declared.iter().flat_map(|d| &d.waits);
+        let briefing = self.briefing.iter().flat_map(|b| [&b.next, &b.summary]);
+        let mut found = Vec::new();
+        for link in waits
+            .flat_map(|w| links(&w.target))
+            .chain(self.links.iter().cloned())
+            .chain(links(response))
+            .chain(briefing.flat_map(|text| links(text)))
+        {
+            if found.len() < Link::MAX && !found.contains(&link) {
+                found.push(link);
+            }
+        }
+        found
+    }
     pub fn parent_key(&self) -> Option<String> {
         let parent = self.parent.as_ref()?;
         Some(
@@ -414,6 +519,8 @@ impl Record {
                 .is_none_or(|p| !p.session.is_empty() && valid_text(&p.session, 256))
             && valid_text(&self.prompt, 8192)
             && valid_text(&self.response, 8192)
+            && self.links.len() <= Link::MAX
+            && self.links.iter().all(Link::valid)
             && self.briefing.as_ref().is_none_or(Briefing::valid)
             && self.declared.as_ref().is_none_or(Declared::valid)
             && self
@@ -484,6 +591,7 @@ impl Store {
             }
             if incoming.response_at > old.response_at {
                 old.response = incoming.response;
+                old.links = incoming.links;
                 old.response_at = incoming.response_at;
             }
             if incoming.briefing_at > old.briefing_at {
@@ -746,6 +854,7 @@ pub fn hook(
         prompt_at: 0,
         response: String::new(),
         response_at: 0,
+        links: Vec::new(),
         briefing: None,
         briefing_at: 0,
         declared: None,
@@ -760,18 +869,18 @@ pub fn hook(
                 .get("prompt")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default(),
-            1600,
+            EXCERPT,
         );
         record.prompt_at = ts;
     }
     if event == "Stop" {
-        record.response = excerpt(
-            payload
-                .get("last_assistant_message")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default(),
-            1600,
-        );
+        let response = payload
+            .get("last_assistant_message")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        record.response = excerpt(response, EXCERPT);
+        record.links = links(response);
+        record.links.truncate(Link::MAX);
         record.response_at = ts;
     }
     if tool == Tool::Claude && matches!(event, "Stop" | "SessionStart" | "SessionEnd") {
@@ -1240,6 +1349,75 @@ mod tests {
         old["record"].as_object_mut().unwrap().remove("declared_at");
         let old = Message::parse(&old.to_string()).unwrap();
         assert!(old.briefing.is_some() && old.declared.is_none());
+    }
+
+    #[test]
+    fn merge_request_and_pipeline_addresses_are_found_in_what_agents_write() {
+        let link = |project: &str, kind, id| Link {
+            project: project.into(),
+            kind,
+            id,
+        };
+        use LinkKind::{MergeRequest, Pipeline};
+        let app = "gitlab.example.com/group/sub.team/my_app";
+        assert_eq!(
+            links(
+                "Pushed. See [!482](https://GitLab.example.com/group/sub.team/my_app/-/merge_requests/482/diffs#note_1) \
+                 and **https://gitlab.example.com/group/sub.team/my_app/-/pipelines/48211**. Again: \
+                 <https://gitlab.example.com/group/sub.team/my_app/-/pipelines/48211>, then \
+                 https://gitlab.example.com/a/b/-/pipelines/7."
+            ),
+            [
+                link(app, MergeRequest, 482),
+                link(app, Pipeline, 48211),
+                link("gitlab.example.com/a/b", Pipeline, 7)
+            ]
+        );
+        for other in [
+            "http://gitlab.example.com/a/b/-/pipelines/7",
+            "https://gitlab.example.com/a/b/-/pipelines/new",
+            "https://gitlab.example.com/a/b/-/pipelines",
+            "https://gitlab.example.com/a/b/-/jobs/7",
+            "https://gitlab.example.com/a/../b/-/pipelines/7",
+            "https://gitlab.example.com/-/pipelines/7",
+            "https://token@gitlab.example.com/a/b/-/pipelines/7",
+            "https://gitlab.example.com/a/b/-/pipelines/0",
+        ] {
+            assert_eq!(links(other), [], "{other}");
+        }
+
+        // The link is past the part of the response that is kept; the hook still finds it.
+        let address = "https://gitlab.example.com/a/b/-/pipelines/48211";
+        let hook = |message: String| {
+            let payload = serde_json::json!({"hook_event_name":"Stop", "session_id":"a",
+                "last_assistant_message": message});
+            hook(Tool::Claude, &payload, "o".into(), "h".into(), None).unwrap()
+        };
+        let long = hook(format!("{} {address}", "x".repeat(EXCERPT)));
+        assert_eq!(long.mentioned(), links(address));
+        // An older helper sends only the excerpt. A number cut short in it is not believed.
+        let mut cut = hook(format!("{} {address}", "x".repeat(EXCERPT - 48)));
+        assert!(cut.response.ends_with("/4821"));
+        cut.links.clear();
+        assert_eq!(cut.mentioned(), []);
+        let mut short = hook(format!("Started {address}"));
+        short.links.clear();
+        assert_eq!(short.mentioned(), links(address));
+        // A report with many is a listing: what the agent waits for, then the first few.
+        let many: String = (1..30)
+            .map(|n| format!("https://gitlab.example.com/a/b/-/pipelines/{n} "))
+            .collect();
+        let mut many = hook(many);
+        assert!(many.valid());
+        many.declared = Some(Declared {
+            waits: vec![Wait {
+                target: address.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let ids: Vec<u64> = many.mentioned().iter().map(|l| l.id).collect();
+        assert_eq!(ids, [48211, 1, 2, 3]);
     }
 
     #[test]

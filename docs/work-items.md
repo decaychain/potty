@@ -15,6 +15,8 @@ gains an **Items** view that lists live sessions under their items. It builds on
 - Ticket keys such as `PTT-128`, picked out of the branch names and the name you gave it. Text
   written by agents is not searched for them.
 - Its member sessions, on any host.
+- GitLab merge requests and pipelines its agents gave the address of. See
+  [Links agents give](#links-agents-give).
 - To-dos for you: things only you can do, such as testing a build by hand.
 - A stage: Planned, In progress, In review, Verifying or Done.
 
@@ -65,10 +67,11 @@ At the top right the card says who has to act next. It is the first of these tha
 2. **CI failed**, **Pipeline canceled** or **Pipeline passed**: that result is ready for you to
    pass to an agent. With several, the worst is named.
 3. **Agent working**.
-4. What [GitLab shows](#observed-state): CI failed, Waiting on CI, and so on.
-5. What idle sessions [declared](#what-agents-declare) they wait for: **Waiting on CI**,
+4. **Done**, if you closed the item.
+5. What [GitLab shows](#observed-state): CI failed, CI failing, Waiting on CI, and so on.
+6. What idle sessions [declared](#what-agents-declare) they wait for: **Waiting on CI**,
    **Waiting on reviewer**, or **Waiting**.
-6. The sessions' own state: **Response ready**, **Idle**, or **No live session**.
+7. The sessions' own state: **Response ready**, **Idle**, or **No live session**.
 
 Below the stage line the card lists, when there are any: merge requests and pipelines, lines
 such as `Claude waits on a pipeline: e2e suite`, and a **For you** checklist. Open to-dos are
@@ -76,7 +79,8 @@ always shown; finished ones only on an unfolded card. Tick one off when you have
 right-click it to remove it.
 
 The item's live sessions are listed under the card exactly as in the Current view, with their
-sub-agents nested. Click the card to fold them away. A pane taking focus unfolds its item.
+sub-agents nested. Click the card to fold them away. Only you fold and unfold: when a pane whose
+session is in a folded item takes focus, the card is scrolled to and outlined but stays folded.
 Items with live sessions come first, in session order; the others follow, most recently changed
 first. The **All / Needs you / Ready** filters apply to sessions, and with one active only items
 with matching sessions are shown.
@@ -98,8 +102,9 @@ answered, else the most recently active. The up control returns the item to the 
 
 A docked item stays docked when its sessions change state, when another session joins it, and
 across restarts. To-dos, nudge offers and merge request lines are not shown in the dock, only
-their effect on the label. Closing an item takes it out of the dock. The state is stored with
-the item, so all your local windows share it.
+their effect on the label. A closed item can be docked too, and shows **Done**. Restoring a closed
+item turns on **Show closed items**, so that it is listed even without a live session. The state
+is stored with the item, so all your local windows share it.
 
 A pending **Tell Claude** or **Tell Codex** offer changes the dock label to the pipeline's result.
 Restore the item to pass on or dismiss the pipeline result.
@@ -213,23 +218,25 @@ A nudge is typed into a terminal, so the rules for sending one are narrow:
 Which pipeline is "the awaited one":
 
 - If the agent gave the pipeline's address in the wait's `target`, that pipeline, or a newer one
-  that replaced it on the same repository and branch. Until the named pipeline has been seen,
+  that replaced it on the same repository and branch. A canceled pipeline with a newer one on
+  its branch counts as replaced. Until the named pipeline has been seen,
   only the reporting session's branch can supply a replacement. A larger pipeline number on
   another branch or host does not count. This works even when it finished before Potty first looked.
-- Otherwise, the item's single current pipeline, and only once Potty has seen it running or
+- Otherwise, the single current pipeline of the item's branches, or, if they have none, of what
+  its agents linked, and only once Potty has seen it running or
   seen it replace an earlier one after the wait was declared. A pipeline that was already
   finished when the wait was first noticed may be the one from before the push, so it is not
   reported. With two current pipelines and no address, nothing is reported.
 
 Only passed, failed and canceled pipelines are reported. Waits on review or on anything else
-are shown but not nudged. Nudges need observed state, so they need the session's branch to
-belong to a work item on a configured GitLab host.
+are shown but not nudged. Nudges need observed state, so they need the session to be in a work
+item whose branch, or a pipeline its agent linked, is on a configured GitLab host.
 
 ## Observed state
 
 Potty can ask GitLab for the merge requests and pipelines of an item's branches, and JIRA for
-the status of its tickets. These are facts from the services, shown on the card, and never taken
-from what an agent wrote.
+the status of its tickets. These are facts from the services, shown on the card. An agent can
+only point to a merge request or pipeline; its state is never taken from what the agent wrote.
 
 ### Setting it up
 
@@ -271,27 +278,53 @@ is not `https://` are errors, shown at the top of the panel.
 For each branch of an open item whose repository is on a configured GitLab host:
 
 - one line per merge request with that source branch that is open or merged (at most three),
-  such as `!482  pipeline running | 1 of 2 approvals | open threads`. The number links to the
-  merge request and its title is in the tooltip. Drafts and conflicts are named.
+  such as `!482  pipeline running  1 of 2 approvals | open threads`. The number links to the
+  merge request, with its title in the tooltip, and the pipeline's state links to the pipeline.
+  Drafts and conflicts are named.
 - with no open merge request, the branch's latest pipeline.
+- under a running or failed pipeline, up to four of the jobs that failed, each a link. GitLab
+  calls a pipeline running until its last job is over; Potty says `pipeline failing` as soon as
+  one job has failed. Jobs that are allowed to fail are left out. Of a child pipeline only the
+  job that started it is looked at.
 
 Each ticket key becomes a link to the ticket, followed by its JIRA status, with the summary in
 the tooltip. A request that failed is reported in place of the result, for example
 `GitLab refused the token for gitlab.example.com (401)`.
+
+### Links agents give
+
+A pipeline need not run on the item's branch, and an agent may work in a worktree its session
+does not report, or on `main`. So Potty also follows GitLab addresses of merge requests and
+pipelines (`https://<host>/<project>/-/pipelines/<number>`) that a member session gives: in the
+message that ends its turn, in its briefing, or as the target of a wait. Up to four are taken per
+report and eight kept per item. The session's host needs a `potty-notify` and `potty-session`
+that look through the whole message; from older ones only its first 1600 characters are searched.
+
+They are shown like the item's own, with `on <branch>` for a pipeline. One that a branch of the
+item shows already is not repeated, and a pipeline gives way to a newer one for the same branch
+or merge request. If an agent linked something that is not part of the work, right-click its
+number and choose **Stop showing this**; it does not come back.
+
+An open linked merge request counts for the [stage](#stages). A merged one counts only if its
+title or source branch names one of the item's tickets, because the agent may only have mentioned
+it. Addresses on hosts missing from `services.toml` are never requested.
+
+### The card's label
 
 With no session needing you or working, the card's label is the first of these that applies:
 
 | Label | When |
 |---|---|
 | CI failed | A current pipeline failed |
+| CI failing | A job failed in a current pipeline that is still running |
 | Waiting on CI | A current pipeline is running or pending |
 | Merge conflicts | An open merge request has conflicts |
 | Review comments | An open merge request has unresolved blocking threads |
 | Ready to merge | Every open, non-draft merge request is approved |
 | Waiting on reviewer | An open, non-draft merge request is not yet approved |
 
-"Current pipeline" means the head pipeline of each open merge request, else the branch's latest.
-"Approved" means somebody approved and no required approval is missing; a project that requires
+"Current pipeline" means the head pipeline of each open merge request, else the branch's latest,
+and any pipeline an agent linked that is still shown. "Approved" means somebody approved and no required approval is missing; a project that requires
 none is not treated as approved until someone has looked.
 
 ### How it asks
@@ -299,7 +332,9 @@ none is not treated as approved until someone has looked.
 A background thread polls. An item with a listed session is refreshed every 45 seconds, any
 other open item every 5 minutes, and a branch with a running pipeline every 20 seconds.
 **Refresh GitLab and JIRA** in the panel's `...` menu asks again at once. Closed items are not polled. A branch costs
-one request, plus two per open merge request, or one more without any; a ticket costs one.
+one request, plus two per open merge request, or one more without any. A link costs one, or two
+for an open merge request, and one to a finished pipeline is asked about every 5 minutes. A
+running or failed pipeline costs two more, for its failed jobs. A ticket costs one.
 
 Requests are made by running the system's `curl`, so Potty itself contains no HTTP or TLS code
 and your system certificates and proxy environment variables apply. `curl` must be on the
@@ -320,7 +355,8 @@ replacement, owner-only permissions on Unix, and a 4 MiB limit. A window picks u
 window's changes when the panel opens or a view is selected, and every write builds on the
 newest stored state.
 
-The file holds item names, ticket keys, repository identities, branch names, to-do texts, and
+The file holds item names, ticket keys, repository identities, branch names, the numbers of
+linked merge requests and pipelines, to-do texts, and
 for each member the host, agent, session ID and last briefing title. Each item also remembers the
 last 256 to-do texts that were removed or dropped to make room. Up to 512 items are kept; beyond that the
 longest-untouched closed item is dropped first. An unreadable or invalid file is reported in the
@@ -352,5 +388,5 @@ does not enable it.
 - Only GitLab is asked about merge requests. A repository on GitHub or elsewhere gets no
   observed state, and its stages are set by hand.
 - A merge request is found by its source branch in the project named by the repository's
-  `origin`. One opened from a fork towards another project is not found.
+  `origin`. One opened from a fork towards another project is found only if an agent links it.
 - The number of unresolved threads is not shown, only that some block merging.
