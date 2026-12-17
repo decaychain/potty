@@ -947,7 +947,7 @@ impl Overview {
                     {
                         self.actions
                             .push(OverviewAction::Item(potty::items::Edit::Create {
-                                name: "New work item".into(),
+                                name: String::new(),
                             }));
                     }
                 }
@@ -2143,7 +2143,7 @@ impl Overview {
             let text = if snapshot.items.values().any(|item| item.docked) {
                 "Nothing to list. Docked work items are below."
             } else {
-                "No work items. A session on a feature branch starts one, or use New item."
+                "No work items. Use New item, or expand a session and choose Item."
             };
             ui.add_space(20.0);
             ui.add(egui::Label::new(egui::RichText::new(text).color(chrome_muted())).wrap());
@@ -2573,7 +2573,9 @@ impl Overview {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.spacing_mut().button_padding.x = 4.0;
                         if ui.small_button("Rename").clicked() {
-                            editor = Some((item.id.clone(), item.name.clone(), false));
+                            let title = Some(item.title()).filter(|t| *t != potty::items::UNTITLED);
+                            let title = title.unwrap_or_default().to_owned();
+                            editor = Some((item.id.clone(), title, false));
                         }
                         if ui.small_button("Add to-do").clicked() {
                             editor = Some((item.id.clone(), String::new(), true));
@@ -2690,7 +2692,7 @@ impl Overview {
         let title = record
             .briefing
             .as_ref()
-            .map(|b| potty::agent::excerpt(&b.title, 30))
+            .map(|b| b.title.clone())
             .unwrap_or_default();
         let current = snapshot.item_of(&session).map(|item| item.id.clone());
         let mut choices: Vec<_> = snapshot
@@ -3059,7 +3061,6 @@ fn waiting_on(observed: &[&potty::services::BranchState]) -> Option<(&'static st
             .flat_map(|state| state.pipelines())
             .any(|p| p.phase() == phase)
     };
-    let mut reviewed = open().filter(|mr| !mr.draft).peekable();
     Some(if pipeline(Phase::Failed) {
         ("CI failed", chrome_error())
     } else if observed
@@ -3074,12 +3075,8 @@ fn waiting_on(observed: &[&potty::services::BranchState]) -> Option<(&'static st
         ("Merge conflicts", chrome_warn())
     } else if open().any(|mr| !mr.threads_resolved) {
         ("Review comments", chrome_warn())
-    } else if reviewed.peek().is_none() {
-        return None;
-    } else if reviewed.all(|mr| mr.approved()) {
-        ("Ready to merge", WorkState::Finished.color())
     } else {
-        ("Waiting on reviewer", crate::chrome_blue())
+        return None;
     })
 }
 
@@ -3095,19 +3092,6 @@ fn merge_request_detail(mr: &potty::services::MergeRequest) -> String {
     }
     if mr.pipeline.is_none() {
         parts.push("no pipeline".to_owned());
-    }
-    match &mr.approvals {
-        Some(a) if a.required > 0 => {
-            parts.push(format!(
-                "{} of {} approvals",
-                a.given,
-                a.required.max(a.given)
-            ));
-        }
-        Some(a) if a.given == 1 => parts.push("1 approval".into()),
-        Some(a) if a.given > 1 => parts.push(format!("{} approvals", a.given)),
-        Some(_) => parts.push("no approvals".into()),
-        None => {}
     }
     if !mr.threads_resolved {
         parts.push("open threads".into());
@@ -3220,8 +3204,10 @@ fn observed_lines(ui: &mut egui::Ui, seen: &Observed) -> bool {
                     .on_hover_text(format!("Pipeline #{}", pipeline.id));
             }
             let detail = merge_request_detail(mr);
-            ui.add(egui::Label::new(small(detail.clone(), chrome_muted())).truncate())
-                .on_hover_text(format!("{}\n{detail}", mr.title));
+            if !detail.is_empty() {
+                ui.add(egui::Label::new(small(detail.clone(), chrome_muted())).truncate())
+                    .on_hover_text(format!("{}\n{detail}", mr.title));
+            }
         });
         if let Some(pipeline) = mr.pipeline.as_ref().filter(|_| mr.open()) {
             failed_jobs(ui, pipeline);
@@ -5395,9 +5381,7 @@ mod tests {
     #[allow(deprecated)]
     fn observed_merge_requests_set_the_stage_and_say_what_an_item_waits_for() {
         use potty::items::{Branch, Item, Member, Session, Snapshot};
-        use potty::services::{
-            Approvals, BranchState, MergeRequest, Pipeline, TicketState, Update,
-        };
+        use potty::services::{BranchState, MergeRequest, Pipeline, TicketState, Update};
         let pipeline = |status: &str| {
             Some(Pipeline {
                 id: 48211,
@@ -5406,7 +5390,7 @@ mod tests {
                 ..Default::default()
             })
         };
-        let mr = |status: &str, given: u32, threads_resolved: bool| MergeRequest {
+        let mr = |status: &str, threads_resolved: bool| MergeRequest {
             iid: 482,
             title: "Add overview screen".into(),
             source: "feature/PTT-128".into(),
@@ -5416,11 +5400,6 @@ mod tests {
             conflicts: false,
             threads_resolved,
             pipeline: pipeline(status),
-            approvals: Some(Approvals {
-                given,
-                required: 2,
-                left: 2 - given,
-            }),
         };
         let state = |mrs: Vec<MergeRequest>| BranchState {
             merge_requests: mrs,
@@ -5429,42 +5408,28 @@ mod tests {
         // The pure rules first: what the item waits for, most urgent first.
         let waits = |state: &BranchState| waiting_on(&[state]).map(|(label, _)| label);
         assert_eq!(waits(&state(vec![])), None);
+        assert_eq!(waits(&state(vec![mr("failed", false)])), Some("CI failed"));
         assert_eq!(
-            waits(&state(vec![mr("failed", 2, false)])),
-            Some("CI failed")
-        );
-        assert_eq!(
-            waits(&state(vec![mr("running", 2, false)])),
+            waits(&state(vec![mr("running", false)])),
             Some("Waiting on CI")
         );
         assert_eq!(
-            waits(&state(vec![mr("success", 2, false)])),
+            waits(&state(vec![mr("success", false)])),
             Some("Review comments")
         );
         assert_eq!(
-            waits(&state(vec![mr("success", 1, true)])),
-            Some("Waiting on reviewer")
+            waits(&state(vec![mr("success", true)])),
+            None,
+            "nothing is wrong: the sessions say what is next"
         );
-        assert_eq!(
-            waits(&state(vec![mr("success", 2, true)])),
-            Some("Ready to merge")
-        );
-        let mut conflicted = mr("success", 2, true);
+        let mut conflicted = mr("success", true);
         conflicted.conflicts = true;
         assert_eq!(waits(&state(vec![conflicted])), Some("Merge conflicts"));
-        let mut draft = mr("success", 0, true);
+        let mut draft = mr("success", true);
         draft.draft = true;
-        assert_eq!(
-            waits(&state(vec![draft.clone()])),
-            None,
-            "a draft waits for nobody"
-        );
-        assert_eq!(merge_request_detail(&draft), "draft | 0 of 2 approvals");
-        assert_eq!(
-            merge_request_detail(&mr("running", 1, false)),
-            "1 of 2 approvals | open threads"
-        );
-        let mut merged = mr("success", 2, true);
+        assert_eq!(merge_request_detail(&draft), "draft");
+        assert_eq!(merge_request_detail(&mr("running", false)), "open threads");
+        let mut merged = mr("success", true);
         merged.state = "merged".into();
         assert_eq!(merge_request_detail(&merged), "merged");
         let no_pipeline = BranchState {
@@ -5551,7 +5516,7 @@ mod tests {
 
         overview.observed(Update::Branch(
             branch.clone(),
-            state(vec![mr("running", 1, true)]),
+            state(vec![mr("running", true)]),
         ));
         overview.observed(Update::Ticket(
             "PTT-128".into(),
@@ -5568,7 +5533,6 @@ mod tests {
             "Waiting on CI",
             "!482",
             "pipeline running",
-            "1 of 2 approvals",
             "PTT-128",
             "In Review",
         ] {
@@ -5612,7 +5576,7 @@ mod tests {
         );
 
         // A job has failed while the rest of the pipeline is still running.
-        let mut failing = state(vec![mr("running", 1, true)]);
+        let mut failing = state(vec![mr("running", true)]);
         failing.merge_requests[0].pipeline.as_mut().unwrap().failed = ["lint", "e2e"]
             .map(|name| potty::services::Job {
                 name: name.into(),
@@ -5663,7 +5627,7 @@ mod tests {
         // A merged one that was only mentioned is shown but does not finish the item.
         snapshot.items.get_mut("one").unwrap().branches.clear();
         overview.set_items(Some(snapshot.clone()));
-        let mut other = mr("success", 2, true);
+        let mut other = mr("success", true);
         other.state = "merged".into();
         for (source, stage) in [("fix/other", "In progress"), ("feature/PTT-128", "Done")] {
             other.source = source.into();

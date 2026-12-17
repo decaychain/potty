@@ -81,7 +81,7 @@ Or [build from source](#build--run).
   [Attention feed](#attention-feed) and [the design doc](docs/attention-feed.md).
 - **Session overview and work items** *(experimental)* — a side panel listing agent sessions
   with a briefing each agent maintains, sub-agents nested under the session that started them,
-  and sessions grouped into work items by repository and branch. See
+  and sessions you group into work items. See
   [session overview](docs/session-overview.md) and [work items](docs/work-items.md).
 - **Pane sharing** *(experimental)* — lend a live pane (say, an SSH session behind jump hosts
   and a second factor) to an agent in another pane: right-click → *Share with agent*, paste the

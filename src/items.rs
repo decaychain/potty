@@ -23,6 +23,10 @@ const MAX_FILE: u64 = 4 * 1024 * 1024;
 /// Branches that many tasks pass through. Working on one says nothing about which item it is.
 const SHARED_BRANCHES: &[&str] = &["main", "master", "develop", "trunk"];
 
+/// The title of an item nobody has named and no session has given one. Earlier versions stored
+/// it as the name of every new item, so as a name it counts as none.
+pub const UNTITLED: &str = "New work item";
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
@@ -129,6 +133,10 @@ pub struct Item {
     /// The user's name for it. Empty until they give one; see `title`.
     #[serde(default)]
     pub name: String,
+    /// Taken from the first session to report a title, and kept: an item that changed its title
+    /// with every session would be hard to find again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub borrowed_title: String,
     #[serde(default)]
     pub tickets: Vec<String>,
     #[serde(default)]
@@ -162,12 +170,22 @@ pub struct Item {
 
 impl Item {
     pub fn title(&self) -> &str {
-        [&self.name]
+        [&self.name, &self.borrowed_title]
             .into_iter()
             .chain(self.members.iter().rev().map(|m| &m.title))
             .chain(self.branches.iter().map(|b| &b.branch))
-            .find(|s| !s.trim().is_empty())
-            .map_or("Work item", String::as_str)
+            .map(String::as_str)
+            .find(|s| !s.trim().is_empty() && *s != UNTITLED)
+            .unwrap_or(UNTITLED)
+    }
+    /// Whether a session's title may become the item's.
+    fn untitled(&self) -> bool {
+        (self.name.trim().is_empty() || self.name == UNTITLED) && self.borrowed_title.is_empty()
+    }
+    fn borrow_title(&mut self, title: &str) {
+        if self.untitled() {
+            self.borrowed_title = title.to_owned();
+        }
     }
     pub fn stage(&self) -> Stage {
         if self.closed {
@@ -253,6 +271,7 @@ impl Item {
         !self.id.is_empty()
             && self.id.len() <= 128
             && text(&self.name, 120)
+            && text(&self.borrowed_title, 120)
             && self.tickets.len() <= MAX_TICKETS
             && self.tickets.iter().all(|t| !t.is_empty() && text(t, 64))
             && self.branches.len() <= MAX_BRANCHES
@@ -347,7 +366,7 @@ pub fn tickets(text: &str) -> Vec<String> {
 pub struct Snapshot {
     pub version: u32,
     pub items: BTreeMap<String, Item>,
-    /// Sessions the user took out of every item. The automatic rules leave them alone.
+    /// Sessions the user took out of every item.
     #[serde(default)]
     pub detached: Vec<Session>,
     /// Detached sessions whose older, per-session dock marks should be ignored. Cleared when
@@ -365,19 +384,6 @@ impl Default for Snapshot {
             undocked_sessions: Vec::new(),
         }
     }
-}
-
-/// What a session report does to the items. Decided on a snapshot, applied to the newest one.
-#[derive(Debug, PartialEq)]
-enum Change {
-    /// Already a member: remember a new title, and adopt a branch it moved to.
-    Touch {
-        item: String,
-    },
-    Join {
-        item: String,
-    },
-    Create,
 }
 
 impl Snapshot {
@@ -399,15 +405,17 @@ impl Snapshot {
     pub fn item_of(&self, session: &Session) -> Option<&Item> {
         self.items.values().find(|item| item.has(session))
     }
-    fn owner(&self, branch: &Branch) -> Option<&Item> {
-        // An open item wins over a closed one that used the branch before it.
+    /// Whether another open item has this branch, so that it is not this one's to show.
+    fn taken(&self, branch: &Branch, by: &str) -> bool {
         self.items
             .values()
-            .filter(|item| item.branches.contains(branch))
-            .min_by_key(|item| (item.closed, std::cmp::Reverse(item.updated)))
+            .any(|item| !item.closed && item.id != by && item.branches.contains(branch))
     }
 
-    fn decide(&self, record: &Record) -> Option<Change> {
+    /// The item a session report changes, if it changes one. A session is only ever put in an
+    /// item by the user: what it has checked out is often left over from other work, and a wrong
+    /// guess costs more than none. Decided on a snapshot, applied to the newest one.
+    fn decide(&self, record: &Record) -> Option<String> {
         // A sub-agent is shown with its parent; it is never a member in its own right.
         if !record.valid()
             || !record.has_content()
@@ -422,98 +430,44 @@ impl Snapshot {
             .as_ref()
             .map_or_else(String::new, |b| member_title(&b.title));
         let branch = Branch::of(record).filter(|b| !b.shared());
-        if let Some(item) = self.item_of(&session) {
-            let member = item.members.iter().find(|m| m.id == session)?;
-            let retitled = !title.is_empty() && member.title != title;
-            let moved = branch.as_ref().is_some_and(|b| {
-                !item.branches.contains(b)
-                    && item.branches.len() < MAX_BRANCHES
-                    && self.owner(b).is_none()
-            });
-            let declares = (item.tickets.len() < MAX_TICKETS
-                && declared_tickets(record)
-                    .iter()
-                    .any(|t| !item.tickets.contains(t)))
-                || declared_todos(record).iter().any(|t| {
-                    item.lacks_todo(t)
-                        && (item.todos.len() < MAX_TODOS || item.todos.iter().any(|t| t.done))
-                })
-                || record.mentioned().iter().any(|link| item.lacks_link(link));
-            return (retitled || moved || declares).then(|| Change::Touch {
-                item: item.id.clone(),
-            });
-        }
-        if self.detached.contains(&session) {
-            return None;
-        }
-        // The branch decides first: it is a fact, and what an agent declares is a claim.
-        if let Some(item) = branch.as_ref().and_then(|b| self.owner(b)) {
-            return Some(Change::Join {
-                item: item.id.clone(),
-            });
-        }
-        // Then the tickets the session says it works on, if they point at one open item.
-        let declared = declared_tickets(record);
-        let mut ticketed = self
-            .items
-            .values()
-            .filter(|item| !item.closed && declared.iter().any(|t| item.tickets.contains(t)));
-        if let (Some(item), None) = (ticketed.next(), ticketed.next()) {
-            return Some(Change::Join {
-                item: item.id.clone(),
-            });
-        }
-        (branch.is_some() || !declared.is_empty()).then_some(Change::Create)
+        let item = self.item_of(&session)?;
+        let member = item.members.iter().find(|m| m.id == session)?;
+        let retitled = !title.is_empty() && (member.title != title || item.untitled());
+        let moved = branch.as_ref().is_some_and(|b| {
+            !item.branches.contains(b)
+                && item.branches.len() < MAX_BRANCHES
+                && !self.taken(b, &item.id)
+        });
+        let declares = (item.tickets.len() < MAX_TICKETS
+            && declared_tickets(record)
+                .iter()
+                .any(|t| !item.tickets.contains(t)))
+            || declared_todos(record).iter().any(|t| {
+                item.lacks_todo(t)
+                    && (item.todos.len() < MAX_TODOS || item.todos.iter().any(|t| t.done))
+            })
+            || record.mentioned().iter().any(|link| item.lacks_link(link));
+        (retitled || moved || declares).then(|| item.id.clone())
     }
 
-    fn commit(&mut self, change: Change, record: &Record) {
+    fn commit(&mut self, id: &str, record: &Record) {
         let now = crate::agent::now();
-        let member = Member {
-            id: Session::of(record),
-            title: record
-                .briefing
-                .as_ref()
-                .map(|b| member_title(&b.title))
-                .unwrap_or_default(),
-        };
-        let branch = Branch::of(record).filter(|b| !b.shared());
-        let id = match change {
-            Change::Touch { item } | Change::Join { item } => item,
-            Change::Create => {
-                let id = unique_id();
-                self.items.insert(
-                    id.clone(),
-                    Item {
-                        id: id.clone(),
-                        created: now,
-                        ..Item::default()
-                    },
-                );
-                id
-            }
-        };
-        let free = branch
+        let session = Session::of(record);
+        let title = record
+            .briefing
             .as_ref()
-            .is_some_and(|b| self.owner(b).is_none_or(|owner| owner.id == id));
-        let Some(item) = self.items.get_mut(&id) else {
+            .map_or_else(String::new, |b| member_title(&b.title));
+        let branch = Branch::of(record).filter(|b| !b.shared() && !self.taken(b, id));
+        let Some(item) = self.items.get_mut(id) else {
             return;
         };
-        match item.members.iter_mut().find(|m| m.id == member.id) {
-            Some(old) if !member.title.is_empty() => old.title = member.title,
-            Some(_) => {}
-            None => {
-                // New work on a closed item's branch means it was not finished after all.
-                item.closed = false;
-                if item.stage == Some(Stage::Done) {
-                    item.stage = None;
-                }
-                item.members.push(member);
-                let extra = item.members.len().saturating_sub(MAX_MEMBERS);
-                item.members.drain(..extra);
+        if !title.is_empty() {
+            item.borrow_title(&title);
+            if let Some(member) = item.members.iter_mut().find(|m| m.id == session) {
+                member.title = title;
             }
         }
         if let Some(branch) = branch
-            && free
             && !item.branches.contains(&branch)
             && item.branches.len() < MAX_BRANCHES
         {
@@ -532,7 +486,6 @@ impl Snapshot {
             item.add_link(link);
         }
         item.updated = now;
-        self.evict();
     }
 
     fn evict(&mut self) {
@@ -570,7 +523,7 @@ pub enum Edit {
         title: String,
         item: Option<String>,
     },
-    /// Take a session out of its item and keep the automatic rules from putting it back.
+    /// Take a session out of its item.
     Detach {
         session: Session,
     },
@@ -728,8 +681,8 @@ impl Repository {
         let mut changed = false;
         self.transaction(|snapshot| {
             // Another window may have dealt with this session already.
-            if let Some(change) = snapshot.decide(record) {
-                snapshot.commit(change, record);
+            if let Some(item) = snapshot.decide(record) {
+                snapshot.commit(&item, record);
                 changed = true;
             }
             Ok(())
@@ -775,6 +728,7 @@ impl Repository {
                         created: now,
                         ..Item::default()
                     });
+                    item.borrow_title(&member.title);
                     item.members.push(member);
                     let extra = item.members.len().saturating_sub(MAX_MEMBERS);
                     item.members.drain(..extra);
@@ -797,6 +751,8 @@ impl Repository {
                 Edit::Rename { id, name } => {
                     let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
                     item.name = name.trim().to_owned();
+                    // Without a name of its own it takes the next title a session reports.
+                    item.borrowed_title.clear();
                     item.retag();
                     item.updated = now;
                 }
@@ -917,6 +873,19 @@ mod tests {
         record.briefing_at = record.state_at;
         record
     }
+    /// Put a session in an item (`None`: one of its own) as the user does, and let it report.
+    fn assign(repo: &mut Repository, record: &Record, item: Option<&str>) -> String {
+        let title = record.briefing.as_ref().map(|b| b.title.clone());
+        repo.apply(&Edit::Assign {
+            session: Session::of(record),
+            title: title.unwrap_or_default(),
+            item: item.map(str::to_owned),
+        })
+        .unwrap();
+        repo.observe(record).unwrap();
+        let item = repo.snapshot.item_of(&Session::of(record));
+        item.unwrap().id.clone()
+    }
     fn only(repo: &Repository) -> &Item {
         assert_eq!(repo.snapshot.items.len(), 1);
         repo.snapshot.items.values().next().unwrap()
@@ -931,7 +900,7 @@ mod tests {
             "Révision\n\t des changements",
         );
         assert!(record.valid());
-        assert!(repo.observe(&record).unwrap());
+        assign(&mut repo, &record, None);
         assert_eq!(only(&repo).title(), "Révision des changements");
         assert!(!repo.observe(&record).unwrap());
         assert_eq!(temp.repo().snapshot, repo.snapshot);
@@ -951,199 +920,180 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_only_sessions_do_not_create_empty_items() {
-        let temp = Temp::new();
-        let mut repo = temp.repo();
-        let mut record = session("empty", "laptop", "feature/empty");
-        record.prompt.clear();
-        for state in [
-            agent::State::Unknown,
-            agent::State::Working,
-            agent::State::ResponseReady,
-            agent::State::Ended,
-        ] {
-            record.state = state;
-            assert!(!repo.observe(&record).unwrap());
-        }
-        assert!(repo.snapshot.items.is_empty());
-        record.state = agent::State::Working;
-        record.prompt = "Review the changes".into();
-        assert!(repo.observe(&record).unwrap());
-    }
-
-    #[test]
-    fn a_feature_branch_gathers_its_sessions_from_every_host() {
+    fn only_the_user_puts_a_session_in_an_item() {
         let temp = Temp::new();
         let mut repo = temp.repo();
         let first = session("a", "laptop", "feature/PTT-128-dashboard");
-        assert!(repo.observe(&first).unwrap());
-        assert!(
-            !repo.observe(&first).unwrap(),
-            "nothing new, nothing written"
-        );
-        let item = only(&repo);
-        assert_eq!(item.title(), "feature/PTT-128-dashboard");
-        assert_eq!(item.tickets, ["PTT-128"]);
-        assert_eq!(item.stage(), Stage::InProgress);
+        assert!(!repo.observe(&first).unwrap(), "no item is made for it");
+        let id = assign(&mut repo, &first, None);
+        assert_eq!(only(&repo).tickets, ["PTT-128"]);
 
-        // Another agent on another host, in a different checkout of the same origin.
-        let mut second = session("b", "build-host", "feature/PTT-128-dashboard");
-        second.tool = Tool::Codex;
-        second.repo = "/srv/checkouts/app".into();
-        assert!(repo.observe(&second).unwrap());
-        assert_eq!(only(&repo).members.len(), 2);
-        // A briefing names the item until the user does.
+        // The same branch, a ticket the item has, or a link to its pipeline: all of that can be
+        // left over from other work, so none of it attaches a new session.
+        let mut second = declaring(
+            session("b", "laptop", "feature/PTT-128-dashboard"),
+            &["PTT-128"],
+            &["Test the build"],
+        );
         assert!(
-            repo.observe(&titled(first.clone(), "PTT-128: New dashboard"))
+            !repo
+                .observe(&titled(second.clone(), "Something else"))
                 .unwrap()
         );
-        assert_eq!(only(&repo).title(), "PTT-128: New dashboard");
-        let id = only(&repo).id.clone();
-        repo.apply(&Edit::Rename {
+        assert!(!repo.observe(&second).unwrap());
+        assert_eq!(only(&repo).members.len(), 1);
+        // Nor does it reopen a finished item.
+        let close = |closed| Edit::Close {
             id: id.clone(),
-            name: "Dashboard, also covers PTT-140".into(),
-        })
-        .unwrap();
-        assert_eq!(only(&repo).title(), "Dashboard, also covers PTT-140");
-        assert_eq!(only(&repo).tickets, ["PTT-128", "PTT-140"]);
+            closed,
+        };
+        repo.apply(&close(true)).unwrap();
+        assert!(!repo.observe(&second).unwrap() && only(&repo).closed);
+        repo.apply(&close(false)).unwrap();
 
-        // A different branch, or the same branch name in another repository, is other work.
-        assert!(repo.observe(&session("c", "laptop", "fix/replay")).unwrap());
-        let mut elsewhere = session("d", "laptop", "feature/PTT-128-dashboard");
-        elsewhere.remote = "gitlab.example.com/group/other".into();
-        assert!(repo.observe(&elsewhere).unwrap());
-        assert_eq!(repo.snapshot.items.len(), 3);
-        // Without an origin, a repository is only itself on its own host.
-        let mut local = session("e", "laptop", "spike");
-        local.remote.clear();
-        let mut same = session("f", "laptop", "spike");
-        same.remote.clear();
-        let mut other_host = session("g", "build-host", "spike");
-        other_host.remote.clear();
-        for record in [&local, &same, &other_host] {
-            repo.observe(record).unwrap();
-        }
-        assert_eq!(repo.snapshot.items.len(), 5);
-        assert_eq!(
-            repo.snapshot
-                .item_of(&Session::of(&same))
-                .unwrap()
-                .members
-                .len(),
-            2
-        );
-
-        // Everything survives a restart.
+        // Attached, it brings what it reported before, from any host.
+        second.host = "build-host".into();
+        assign(&mut repo, &second, Some(&id));
+        let item = only(&repo);
+        assert_eq!((item.members.len(), item.open_todos()), (2, 1));
+        assert_eq!(item.branches.len(), 1);
+        assert_eq!(item.stage(), Stage::InProgress);
         assert_eq!(temp.repo().snapshot, repo.snapshot);
     }
 
     #[test]
-    fn shared_branches_sub_agents_and_bare_directories_create_nothing() {
+    fn an_item_takes_the_first_title_a_session_reports_and_keeps_it() {
         let temp = Temp::new();
         let mut repo = temp.repo();
-        for branch in ["main", "master", "develop", "trunk", ""] {
-            assert!(!repo.observe(&session("a", "laptop", branch)).unwrap());
+        // As "New item" makes them, and as it made them before.
+        for name in ["", UNTITLED] {
+            repo.apply(&Edit::Create { name: name.into() }).unwrap();
+            let id = {
+                let mut items = repo.snapshot.items.values();
+                items.find(|i| i.members.is_empty()).unwrap().id.clone()
+            };
+            let title = |repo: &Repository| repo.snapshot.items[&id].title().to_owned();
+            assert_eq!(title(&repo), UNTITLED);
+            let a = session(&format!("a{name}"), "laptop", "main");
+            assign(&mut repo, &a, Some(&id));
+            assert_eq!(title(&repo), UNTITLED, "no session has a title yet");
+            assert!(repo.observe(&titled(a.clone(), "New dashboard")).unwrap());
+            assert_eq!(title(&repo), "New dashboard");
+            // Later titles, of this session or another, leave it alone.
+            assert!(repo.observe(&titled(a.clone(), "Fix the lint")).unwrap());
+            let b = titled(
+                session(&format!("b{name}"), "laptop", "main"),
+                "Write tests",
+            );
+            assign(&mut repo, &b, Some(&id));
+            assert_eq!(title(&repo), "New dashboard");
+            // The user's name wins; taking it away lets the next report name the item again.
+            let rename = |name: &str| Edit::Rename {
+                id: id.clone(),
+                name: name.into(),
+            };
+            repo.apply(&rename("Dashboard, also PTT-140")).unwrap();
+            repo.observe(&titled(a.clone(), "Push it")).unwrap();
+            assert_eq!(title(&repo), "Dashboard, also PTT-140");
+            assert_eq!(repo.snapshot.items[&id].tickets, ["PTT-140"]);
+            repo.apply(&rename("")).unwrap();
+            assert!(repo.observe(&titled(a.clone(), "Push it")).unwrap());
+            assert_eq!(title(&repo), "Push it");
+            assert_eq!(temp.repo().snapshot, repo.snapshot);
         }
-        let mut outside = session("b", "laptop", "feature/x");
-        outside.repo.clear();
-        outside.remote.clear();
-        assert!(!repo.observe(&outside).unwrap());
-        let mut child = session("c", "laptop", "feature/x");
+        // Attaching a session that has a title names the item at once.
+        repo.apply(&Edit::Create {
+            name: String::new(),
+        })
+        .unwrap();
+        let empty = repo.snapshot.items.values().find(|i| i.members.is_empty());
+        let id = empty.unwrap().id.clone();
+        repo.apply(&Edit::Assign {
+            session: Session::of(&session("c", "laptop", "main")),
+            title: "Replay fix".into(),
+            item: Some(id.clone()),
+        })
+        .unwrap();
+        assert_eq!(repo.snapshot.items[&id].title(), "Replay fix");
+    }
+
+    #[test]
+    fn an_item_gathers_the_branches_its_sessions_work_on() {
+        let temp = Temp::new();
+        let mut repo = temp.repo();
+        // Shared branches say nothing about an item.
+        let on = |branch: &str| session("a", "laptop", branch);
+        let id = assign(&mut repo, &on("main"), None);
+        for branch in ["master", "develop", "trunk", ""] {
+            assert!(!repo.observe(&on(branch)).unwrap());
+        }
+        assert!(repo.observe(&on("feature/PTT-7-late")).unwrap());
+        assert!(!repo.observe(&on("main")).unwrap(), "it keeps the branch");
+        assert!(repo.observe(&on("feature/PTT-8-followup")).unwrap());
+        let item = only(&repo);
+        assert_eq!(item.branches.len(), 2);
+        assert_eq!(item.tickets, ["PTT-7", "PTT-8"]);
+        // But not a branch that another open item has.
+        let z = session("z", "laptop", "fix/other");
+        let other = assign(&mut repo, &z, None);
+        assert!(!repo.observe(&on("fix/other")).unwrap());
+        // The same name in another repository, or in one only this host has, is another branch.
+        let mut elsewhere = on("fix/other");
+        elsewhere.remote = "gitlab.example.com/group/other".into();
+        assert!(repo.observe(&elsewhere).unwrap());
+        elsewhere.remote.clear();
+        assert!(repo.observe(&elsewhere).unwrap());
+        assert_eq!(
+            repo.snapshot.items[&id].branches[3].repo,
+            "laptop:/work/app"
+        );
+        // Once that item is closed, the branch is free again.
+        repo.apply(&Edit::Close {
+            id: other,
+            closed: true,
+        })
+        .unwrap();
+        assert!(repo.observe(&on("fix/other")).unwrap());
+
+        // A sub-agent, or a session that may turn out to be one, changes nothing.
+        let mut child = on("feature/child");
         child.parent = Some(Parent {
             tool: Tool::Claude,
             session: "a".into(),
         });
         child.parent_at = 1;
         assert!(!repo.observe(&child).unwrap());
-        let mut undecided = session("d", "laptop", "feature/x");
+        let mut undecided = on("feature/child");
         undecided.lineage.pids = vec![100];
         assert!(!repo.observe(&undecided).unwrap());
-        assert!(repo.snapshot.items.is_empty());
-
-        // A session that starts on main and then branches off gets its item at that point.
-        assert!(
-            repo.observe(&session("a", "laptop", "feature/PTT-7-late"))
-                .unwrap()
-        );
-        // It stays there when it returns to main, and takes a second branch with it.
-        assert!(!repo.observe(&session("a", "laptop", "main")).unwrap());
-        assert!(
-            repo.observe(&session("a", "laptop", "feature/PTT-8-followup"))
-                .unwrap()
-        );
-        let item = only(&repo);
-        assert_eq!(item.branches.len(), 2);
-        assert_eq!(item.tickets, ["PTT-7", "PTT-8"]);
-        // But not a branch that another item already owns.
-        assert!(repo.observe(&session("z", "laptop", "fix/other")).unwrap());
-        assert!(!repo.observe(&session("a", "laptop", "fix/other")).unwrap());
-        assert_eq!(repo.snapshot.items.len(), 2);
+        // Nor does a report without any content.
+        let mut empty = on("feature/child");
+        empty.prompt.clear();
+        assert!(!repo.observe(&empty).unwrap());
+        assert_eq!(temp.repo().snapshot, repo.snapshot);
     }
 
     #[test]
-    fn the_users_assignments_outrank_the_automatic_rules() {
+    fn sessions_move_between_items_and_out_of_them() {
         let temp = Temp::new();
         let mut repo = temp.repo();
         let a = session("a", "laptop", "feature/one");
         let b = session("b", "laptop", "feature/two");
-        repo.observe(&a).unwrap();
-        repo.observe(&b).unwrap();
-        let one = repo.snapshot.item_of(&Session::of(&a)).unwrap().id.clone();
-        let two = repo.snapshot.item_of(&Session::of(&b)).unwrap().id.clone();
-
-        // Moved by hand, a session stays where it was put however often it reports.
-        repo.apply(&Edit::Assign {
-            session: Session::of(&b),
-            title: String::new(),
-            item: Some(one.clone()),
-        })
-        .unwrap();
-        assert!(!repo.observe(&b).unwrap());
+        let one = assign(&mut repo, &a, None);
+        let two = assign(&mut repo, &b, None);
+        assert_eq!(assign(&mut repo, &b, Some(&one)), one);
         assert_eq!(repo.snapshot.items[&one].members.len(), 2);
         assert!(repo.snapshot.items[&two].members.is_empty());
         assert_eq!(repo.snapshot.items[&two].stage(), Stage::Planned);
 
-        // Taken out of every item, it is not put back, here or after a restart.
         repo.apply(&Edit::Detach {
             session: Session::of(&b),
         })
         .unwrap();
         assert!(!repo.observe(&b).unwrap());
         assert!(temp.repo().snapshot.item_of(&Session::of(&b)).is_none());
-        // Until the user gives it an item of its own, or an existing one.
-        repo.apply(&Edit::Assign {
-            session: Session::of(&b),
-            title: "Spike".into(),
-            item: None,
-        })
-        .unwrap();
-        let own = repo.snapshot.item_of(&Session::of(&b)).unwrap();
-        assert_eq!((own.title(), own.members.len()), ("Spike", 1));
+        assign(&mut repo, &b, None);
         assert!(repo.snapshot.detached.is_empty());
-        // A session on main has no item until it is given one; that does not claim main.
-        let main = session("m", "laptop", "main");
-        repo.apply(&Edit::Create {
-            name: "Release notes".into(),
-        })
-        .unwrap();
-        let notes = repo
-            .snapshot
-            .items
-            .values()
-            .find(|i| i.name == "Release notes")
-            .unwrap()
-            .id
-            .clone();
-        assert_eq!(repo.snapshot.items[&notes].stage(), Stage::Planned);
-        repo.apply(&Edit::Assign {
-            session: Session::of(&main),
-            title: String::new(),
-            item: Some(notes.clone()),
-        })
-        .unwrap();
-        repo.observe(&main).unwrap();
-        assert!(repo.snapshot.items[&notes].branches.is_empty());
-        assert!(!repo.observe(&session("n", "laptop", "main")).unwrap());
 
         let gone = Edit::Assign {
             session: Session::of(&a),
@@ -1170,7 +1120,7 @@ mod tests {
         let mut repo = temp.repo();
         let a = session("a", "laptop", "feature/PTT-128-dashboard");
         let test = "Test the build by hand on the staging box";
-        assert!(repo.observe(&declaring(a.clone(), &[], &[test])).unwrap());
+        assign(&mut repo, &declaring(a.clone(), &[], &[test]), None);
         let (id, todo) = {
             let item = only(&repo);
             assert_eq!(item.open_todos(), 1);
@@ -1253,7 +1203,7 @@ mod tests {
             &[],
             &["Test the build"],
         );
-        repo.observe(&record).unwrap();
+        assign(&mut repo, &record, None);
         let id = only(&repo).id.clone();
         repo.apply(&Edit::RemoveTodo {
             id: id.clone(),
@@ -1296,7 +1246,7 @@ mod tests {
             &[],
             &["Test the build"],
         );
-        repo.observe(&record).unwrap();
+        assign(&mut repo, &record, None);
         let id = only(&repo).id.clone();
         let add = |repo: &mut Repository, text: String| {
             let id = id.clone();
@@ -1334,59 +1284,23 @@ mod tests {
     }
 
     #[test]
-    fn declared_tickets_place_sessions_that_no_branch_places() {
+    fn tickets_a_member_declares_are_added_to_its_item() {
         let temp = Temp::new();
         let mut repo = temp.repo();
-        // On main, nothing but the declared ticket says what this session is for.
-        let first = declaring(
-            session("a", "laptop", "main"),
-            &["PTT-200", "not a key"],
-            &[],
-        );
-        assert!(repo.observe(&first).unwrap());
-        let item = only(&repo);
-        assert_eq!(
-            (item.tickets.clone(), item.branches.len()),
-            (vec!["PTT-200".to_owned()], 0)
-        );
-        // A second session declaring it joins, wherever it runs.
-        let second = declaring(session("b", "build-host", "main"), &["PTT-200"], &[]);
-        assert!(repo.observe(&second).unwrap());
-        assert_eq!(only(&repo).members.len(), 2);
-        // A member declaring a further ticket adds it to the item.
-        let both = declaring(session("a", "laptop", "main"), &["PTT-200", "PTT-201"], &[]);
-        assert!(repo.observe(&both).unwrap());
+        let on = |tickets: &[&str]| declaring(session("a", "laptop", "main"), tickets, &[]);
+        assign(&mut repo, &on(&["PTT-200", "not a key"]), None);
+        assert_eq!(only(&repo).tickets, ["PTT-200"]);
+        assert!(repo.observe(&on(&["PTT-200", "PTT-201"])).unwrap());
         assert_eq!(only(&repo).tickets, ["PTT-200", "PTT-201"]);
-        assert!(!repo.observe(&both).unwrap());
-
-        // The branch outranks the declaration: this session is on another item's branch.
-        repo.observe(&session("c", "laptop", "feature/other"))
-            .unwrap();
-        let claims = declaring(session("d", "laptop", "feature/other"), &["PTT-200"], &[]);
-        repo.observe(&claims).unwrap();
-        let other = repo.snapshot.item_of(&Session::of(&claims)).unwrap();
-        assert_eq!(other.members.len(), 2);
-        // Having joined by branch, its declared ticket is now on both open items, so a later
-        // session declaring only that ticket is ambiguous and gets an item of its own.
-        assert_eq!(other.tickets, ["PTT-200"]);
-        let late = declaring(session("e", "laptop", "main"), &["PTT-200"], &[]);
-        assert!(repo.observe(&late).unwrap());
-        assert_eq!(repo.snapshot.items.len(), 3);
-        // Without a branch or a usable ticket there is still no item.
-        assert!(
-            !repo
-                .observe(&declaring(session("f", "laptop", "main"), &["nope"], &[]))
-                .unwrap()
-        );
+        assert!(!repo.observe(&on(&["PTT-201"])).unwrap());
     }
 
     #[test]
-    fn stages_follow_the_user_and_new_work_reopens_a_closed_item() {
+    fn stages_follow_the_user() {
         let temp = Temp::new();
         let mut repo = temp.repo();
         let a = session("a", "laptop", "feature/one");
-        repo.observe(&a).unwrap();
-        let id = only(&repo).id.clone();
+        let id = assign(&mut repo, &a, None);
         let stage = |repo: &mut Repository, stage| {
             repo.apply(&Edit::Stage {
                 id: id.clone(),
@@ -1402,15 +1316,12 @@ mod tests {
         // The session that was already there finishing its turn does not reopen it.
         assert!(!repo.observe(&a).unwrap());
         assert!(only(&repo).closed);
-        // A new session on its branch does.
-        assert!(
-            repo.observe(&session("b", "laptop", "feature/one"))
-                .unwrap()
-        );
-        assert_eq!(
-            (only(&repo).closed, only(&repo).stage()),
-            (false, Stage::InProgress)
-        );
+        repo.apply(&Edit::Close {
+            id: id.clone(),
+            closed: false,
+        })
+        .unwrap();
+        assert_eq!(only(&repo).stage(), Stage::InProgress);
         repo.apply(&Edit::Close {
             id: id.clone(),
             closed: true,
@@ -1423,8 +1334,7 @@ mod tests {
     fn a_docked_item_stays_docked_until_restored() {
         let temp = Temp::new();
         let mut repo = temp.repo();
-        repo.observe(&session("a", "laptop", "feature/one"))
-            .unwrap();
+        assign(&mut repo, &session("a", "laptop", "feature/one"), None);
         let (id, updated) = (only(&repo).id.clone(), only(&repo).updated);
         let dock = |repo: &mut Repository, docked| {
             let id = id.clone();
@@ -1434,8 +1344,7 @@ mod tests {
         assert!(only(&temp.repo()).docked, "it survives a restart");
         assert_eq!(only(&repo).updated, updated);
         // Another session joining is no reason to leave the dock.
-        repo.observe(&session("b", "laptop", "feature/one"))
-            .unwrap();
+        assign(&mut repo, &session("b", "laptop", "main"), Some(&id));
         assert!(only(&repo).docked && only(&repo).members.len() == 2);
         dock(&mut repo, false);
         assert!(!only(&repo).docked);
@@ -1456,11 +1365,11 @@ mod tests {
     fn links_agents_give_stay_on_the_item_until_the_user_takes_them_off() {
         let temp = Temp::new();
         let mut repo = temp.repo();
-        // Work on a shared branch, placed by its ticket: only the links say where its CI is.
+        // Work on a shared branch: only the links say where its CI is.
         let mut record = declaring(session("a", "laptop", "main"), &["PTT-128"], &[]);
         let address = |id: u64| format!("https://gitlab.example.com/group/app/-/pipelines/{id}");
         record.response = format!("I started the pipeline: {}", address(1));
-        assert!(repo.observe(&record).unwrap());
+        assign(&mut repo, &record, None);
         assert!(only(&repo).branches.is_empty());
         assert_eq!(only(&repo).links, agent::links(&address(1)));
         assert!(!repo.observe(&record).unwrap(), "nothing new to store");
@@ -1494,7 +1403,7 @@ mod tests {
         let mut repo = temp.repo();
         let record = session("a", "remote", "feature/review");
         let session = Session::of(&record);
-        repo.observe(&record).unwrap();
+        assign(&mut repo, &record, None);
         repo.apply(&Edit::Detach {
             session: session.clone(),
         })
@@ -1545,17 +1454,11 @@ mod tests {
     fn windows_share_one_file_and_bad_files_are_refused() {
         let temp = Temp::new();
         let (mut first, mut second) = (temp.repo(), temp.repo());
-        first
-            .observe(&session("a", "laptop", "feature/one"))
-            .unwrap();
+        let id = assign(&mut first, &session("a", "laptop", "feature/one"), None);
         // The second window has not looked yet, but its write builds on the first one's.
-        second
-            .observe(&session("b", "laptop", "feature/one"))
-            .unwrap();
+        assign(&mut second, &session("b", "laptop", "main"), Some(&id));
         assert_eq!(only(&second).members.len(), 2);
-        second
-            .observe(&session("c", "laptop", "feature/two"))
-            .unwrap();
+        assign(&mut second, &session("c", "laptop", "feature/two"), None);
         first.refresh().unwrap();
         assert_eq!(first.snapshot, second.snapshot);
         #[cfg(unix)]
@@ -1571,7 +1474,7 @@ mod tests {
         assert!(first.refresh().is_err());
         assert!(
             first
-                .observe(&session("d", "laptop", "feature/three"))
+                .observe(&session("a", "laptop", "feature/three"))
                 .is_err()
         );
         assert_eq!(

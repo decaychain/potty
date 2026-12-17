@@ -279,7 +279,6 @@ mod tests {
                 conflicts: false,
                 threads_resolved: true,
                 pipeline: Some(pipeline(id, status)),
-                approvals: None,
             }],
             ..Default::default()
         }

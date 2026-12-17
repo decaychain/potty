@@ -6504,6 +6504,18 @@ impl App {
                         }
                         self.overview.set_items(Some(repo.snapshot.clone()));
                     }
+                    // What the session already reported goes to its new item now, not only with
+                    // its next report.
+                    if let potty::items::Edit::Assign { session, .. } = &edit {
+                        let records = self.overview.store.records.values();
+                        let keys: Vec<String> = records
+                            .filter(|r| potty::items::Session::of(r) == *session)
+                            .map(|r| r.key())
+                            .collect();
+                        for key in keys {
+                            self.observe_item(&key);
+                        }
+                    }
                     self.sync_watch();
                 }
                 overview::OverviewAction::RefreshContexts => {

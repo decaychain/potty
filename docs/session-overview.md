@@ -179,7 +179,7 @@ Prompt excerpts, including the expanded stale-briefing prompt, are limited to fo
 Sessions with no prompt, response, briefing or structured declaration are suppressed from the
 live overview and sub-agent counts. Their lifecycle records are kept for parent detection.
 They appear once content arrives; approval requests remain visible even without an excerpt.
-An empty lifecycle record alone does not create a work item.
+An empty lifecycle record alone does not change a work item.
 
 A session started by another agent is listed directly under it, indented, and labelled
 **Sub-agent** in its location line. The parent row shows **Sub-agents: N (M working)** for those
@@ -220,7 +220,7 @@ own files without running `git`. The scheme, user name, password or token, port 
 suffix of the URL are dropped before it leaves the helper. The branch leads the working
 directory in a row's location line. Linked worktrees report the repository they belong to. A
 detached HEAD reports no branch. The values are refreshed on every hook event and are what
-[work items](work-items.md) group sessions by.
+[work items](work-items.md) learn their branches from.
 
 Claude's [Stop hook](https://code.claude.com/docs/en/hooks#stop-input) can supply a
 `background_tasks` snapshot. Potty shows a count of reported running/pending tasks, with a monitor

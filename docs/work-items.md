@@ -9,8 +9,9 @@ gains an **Items** view that lists live sessions under their items. It builds on
 
 ## What an item holds
 
-- A name you can set. Until you do, the item is titled after its latest session briefing, and
-  before that after its branch.
+- A name you can set. Until you do, the item takes the first title one of its sessions reports
+  and keeps it. Clear the name under **Rename** to let it take the next one. With no title yet,
+  it is named after its branch, or **New work item**.
 - The branches it owns, each as the repository's `origin` (`host/path`) plus the branch name.
 - Ticket keys such as `PTT-128`, picked out of the branch names and the name you gave it. Text
   written by agents is not searched for them.
@@ -26,35 +27,24 @@ A ticket is an attribute of an item, not its identity. An item can have no ticke
 
 ## How sessions join items
 
-The first rule that applies decides:
+You put them there. A new session is listed under **Unassigned**; expand it and use **Item** to
+move it to an item, give it a new item of its own, or take it out again with **No item**. Potty
+does not guess from the directory, the branch or a ticket: those are often left over from other
+work. What the session has reported so far reaches the item as soon as you assign it.
 
-1. **You assigned it.** Expand a session and use **Item** to move it to another item, give it a
-   new item of its own, or take it out of every item with **No item**. A session you placed or
-   removed is left alone by the rules below.
-2. **It is a sub-agent.** It is shown with the session that started it and is never a member
-   itself. See [Sub-agents](session-overview.md#sub-agents).
-3. **Its branch belongs to an item.** It joins that item. If the item was closed, the new
-   session reopens it.
-4. **It declares a ticket that exactly one open item has.** It joins that item. See
-   [What agents declare](#what-agents-declare).
-5. **Otherwise**, if it is on a branch no item owns, or declares a ticket, a new item is created
-   with that branch and those tickets.
+A sub-agent is shown with the session that started it and is never a member itself. See
+[Sub-agents](session-overview.md#sub-agents).
 
-The branch rules need a Git repository and never apply on `main`, `master`, `develop` or `trunk`:
-many tasks pass through those, so being on one says nothing about which item a session serves.
-A session there with no declared ticket is listed under **Unassigned** until you assign it.
-Assigning one does not make its item own the shared branch. The branch is checked before the
-declared tickets because it is a fact, and a declaration is an agent's claim.
+Membership is sticky: a session stays in its item whatever branch it moves to. Each branch a
+member works on is added to the item, which is how an item comes to own one or several, except
+for
 
-Membership is sticky. A session that starts on `main` and then creates a feature branch gets its
-item at that point. One that moves to a further unowned branch brings that branch into its item,
-which is how an item comes to own two. One that returns to `main`, or moves to a branch another
-item owns, stays where it is.
+- `main`, `master`, `develop` and `trunk`, which many tasks pass through, and
+- a branch that another open item already has.
 
 Two checkouts are the same repository when their `origin` URLs name the same host and path,
-whatever the scheme, user name or `.git` suffix. This is what lets a local session and one on a
-build host land in one item. A repository without an `origin` is identified by host and path, so
-its items stay on that host.
+whatever the scheme, user name or `.git` suffix. A repository without an `origin` is identified
+by host and path.
 
 ## The Items view
 
@@ -116,8 +106,7 @@ is stored with the item, so all your local windows share it.
 A pending **Tell Claude** or **Tell Codex** offer changes the dock label to the pipeline's result.
 Restore the item to pass on or dismiss the pipeline result.
 
-A session you docked before it joined an item, for example because its agent then created a
-feature branch, is listed under the new item. Taking a session out of its item with **No item**
+A session you docked before you assigned it to an item is listed under that item. Taking a session out of its item with **No item**
 returns it to the list, not to the dock. That choice is remembered locally, including across
 restarts, and needs no connection to a remote host. Its older session dock marks are ignored
 until you explicitly dock it again. If its host can be reached, the mark is also cleared there;
@@ -165,9 +154,8 @@ shows them as such.
   withdraw it: a forgetful agent must not lose it for you. Removed to-dos are also remembered,
   so repeated reports cannot restore them; **Add to-do** can restore one deliberately.
   A session with no item shows its to-dos in its own details instead.
-- **`tickets`** are the issue keys the work is for. They are added to the session's item and
-  can place a session that no branch places (rule 4 above). Only strings that look like an
-  issue key are taken.
+- **`tickets`** are the issue keys the work is for. They are added to the session's item, if it
+  has one. Only strings that look like an issue key are taken.
 
 Up to five waits, five to-dos of 300 bytes and eight tickets are taken per report. Unlike the
 briefing itself, these extras are trimmed to fit and not rejected, so an oversized note cannot
@@ -285,9 +273,9 @@ is not `https://` are errors, shown at the top of the panel.
 For each branch of an open item whose repository is on a configured GitLab host:
 
 - one line per merge request with that source branch that is open or merged (at most three),
-  such as `!482  pipeline running  1 of 2 approvals | open threads`. The number links to the
+  such as `!482  pipeline running  open threads`. The number links to the
   merge request, with its title in the tooltip, and the pipeline's state links to the pipeline.
-  Drafts and conflicts are named.
+  Drafts and conflicts are named. Approvals are not looked at.
 - with no open merge request, the branch's latest pipeline.
 - under a running or failed pipeline, up to four of the jobs that failed, each a link. GitLab
   calls a pipeline running until its last job is over; Potty says `pipeline failing` as soon as
@@ -327,20 +315,18 @@ With no session needing you or working, the card's label is the first of these t
 | Waiting on CI | A current pipeline is running or pending |
 | Merge conflicts | An open merge request has conflicts |
 | Review comments | An open merge request has unresolved blocking threads |
-| Ready to merge | Every open, non-draft merge request is approved |
-| Waiting on reviewer | An open, non-draft merge request is not yet approved |
 
 "Current pipeline" means the head pipeline of each open merge request, else the branch's latest,
-and any pipeline an agent linked that is still shown. "Approved" means somebody approved and no required approval is missing; a project that requires
-none is not treated as approved until someone has looked.
+and any pipeline an agent linked that is still shown. If none applies, the label says what the
+item's sessions declared or did last; **Waiting on reviewer** comes from there.
 
 ### How it asks
 
 A background thread polls. An item with a listed session is refreshed every 45 seconds, any
 other open item every 5 minutes, and a branch with a running pipeline every 20 seconds.
 **Refresh GitLab and JIRA** in the panel's `...` menu asks again at once. Closed items are not polled. A branch costs
-one request, plus two per open merge request, or one more without any. A link costs one, or two
-for an open merge request, and one to a finished pipeline is asked about every 5 minutes. A
+one request, plus one per open merge request, or one more without any. A link costs one, and one
+to a finished pipeline is asked about every 5 minutes. A
 running or failed pipeline costs two more, for its failed jobs. A ticket costs one.
 
 Requests are made by running the system's `curl`, so Potty itself contains no HTTP or TLS code
@@ -357,7 +343,7 @@ Observed state is kept in memory only and fetched again after a restart.
 Items live in one per-user file on the machine running the Potty window,
 `$XDG_DATA_HOME/potty/items.json`, falling back to `~/.local/share/potty/items.json`. Remote
 hosts hold no items: a remote session reaches the window as an overview record, and the window
-applies the rules. Local windows share the file under a cross-process lock with atomic
+adds it to its item. Local windows share the file under a cross-process lock with atomic
 replacement, owner-only permissions on Unix, and a 4 MiB limit. A window picks up another
 window's changes when the panel opens or a view is selected, and every write builds on the
 newest stored state.
@@ -382,14 +368,13 @@ does not enable it.
 
 ## Requirements and limits
 
-- Branch and repository come from the overview hooks, so automatic grouping needs a
+- Branch and repository come from the overview hooks, so an item learns its branches only with a
   `potty-notify` that reports them on the host where the agent runs, and for remote sessions a
-  `potty-session` new enough to pass them on. Without them every session is Unassigned and can
-  still be assigned by hand.
+  `potty-session` new enough to pass them on.
 - `origin` is read from the repository's own config file. Includes and `insteadOf` rewrites are
   not followed, and a remote under another name is ignored.
 - Sessions are known to an item by host, agent and session ID. A session resumed under a new ID
-  is a new session and joins by its branch like any other.
+  is a new session and starts out unassigned.
 - An item lists only sessions the overview currently holds. Its other members are remembered in
   the file but not shown.
 - Only GitLab is asked about merge requests. A repository on GitHub or elsewhere gets no

@@ -324,13 +324,6 @@ impl Pipeline {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Approvals {
-    pub given: u32,
-    pub required: u32,
-    pub left: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MergeRequest {
     pub iid: u64,
     pub title: String,
@@ -344,19 +337,11 @@ pub struct MergeRequest {
     /// False while a discussion that blocks merging is unresolved.
     pub threads_resolved: bool,
     pub pipeline: Option<Pipeline>,
-    pub approvals: Option<Approvals>,
 }
 
 impl MergeRequest {
     pub fn open(&self) -> bool {
         self.state == "opened"
-    }
-    /// Somebody approved it and no required approval is missing. GitLab's own `approved` is
-    /// also true when no approval is required and nobody has looked, which is not the same.
-    pub fn approved(&self) -> bool {
-        self.approvals
-            .as_ref()
-            .is_some_and(|a| a.given > 0 && a.left == 0)
     }
 }
 
@@ -511,16 +496,6 @@ fn merge_request(value: &serde_json::Value, host: &str) -> Option<MergeRequest> 
             .as_bool()
             .unwrap_or(true),
         pipeline: pipeline(&value["head_pipeline"], host),
-        approvals: None,
-    })
-}
-
-fn approvals(value: &serde_json::Value) -> Option<Approvals> {
-    let count = |key: &str| value[key].as_u64().map(|n| n.min(999) as u32);
-    Some(Approvals {
-        given: value["approved_by"].as_array()?.len().min(999) as u32,
-        required: count("approvals_required").unwrap_or(0),
-        left: count("approvals_left").unwrap_or(0),
     })
 }
 
@@ -650,14 +625,6 @@ impl<T: Transport> Poller<T> {
         Some(pipeline)
     }
 
-    /// Fill in what a list of merge requests leaves out.
-    fn complete(&mut self, project: &Project, mr: &mut MergeRequest, detail: &serde_json::Value) {
-        mr.pipeline = self.pipeline(project, &detail["head_pipeline"]);
-        if let Ok(value) = self.get(project, &format!("/merge_requests/{}/approvals", mr.iid)) {
-            mr.approvals = approvals(&value);
-        }
-    }
-
     /// Look up what an agent linked. `None` if it is not on a configured GitLab.
     pub fn link(&mut self, link: &Link) -> Option<Linked> {
         let mut found = Linked {
@@ -690,7 +657,7 @@ impl<T: Transport> Poller<T> {
                 let mut mr = merge_request(&value, &project.host)?;
                 found.branch.branch = mr.source.clone();
                 if mr.open() {
-                    self.complete(&project, &mut mr, &value);
+                    mr.pipeline = self.pipeline(&project, &value["head_pipeline"]);
                 }
                 found.state.merge_requests.push(mr);
             }
@@ -751,8 +718,9 @@ impl<T: Transport> Poller<T> {
         {
             open += 1;
             // The list leaves the pipeline out; the single resource has it.
-            let detail = self.get(&project, &format!("/merge_requests/{}", mr.iid));
-            self.complete(&project, mr, &detail.unwrap_or_default());
+            if let Ok(detail) = self.get(&project, &format!("/merge_requests/{}", mr.iid)) {
+                mr.pipeline = self.pipeline(&project, &detail["head_pipeline"]);
+            }
         }
         if open == 0
             && let Ok(latest) = self.get(&project, &format!("/pipelines?ref={name}&per_page=1"))
@@ -1060,17 +1028,11 @@ mod tests {
          "web_url":"https://evil.example.net/group/sub/app/-/merge_requests/475"}]"#;
 
     #[test]
-    fn an_open_merge_request_is_read_with_its_pipeline_and_approvals() {
+    fn an_open_merge_request_is_read_with_its_pipeline() {
         let (mut poller, asked) = scripted(
             GITLAB,
             vec![
                 ("/merge_requests?source_branch=", 200, LIST),
-                (
-                    "/merge_requests/482/approvals",
-                    200,
-                    r#"{"approved":false,"approvals_required":2,"approvals_left":1,
-                        "approved_by":[{"user":{"name":"Reviewer"}}]}"#,
-                ),
                 (
                     "/merge_requests/482",
                     200,
@@ -1101,7 +1063,7 @@ mod tests {
             "open first, then merged, then closed"
         );
         let open = &state.merge_requests[0];
-        assert!(open.open() && !open.draft && !open.threads_resolved && !open.approved());
+        assert!(open.open() && !open.draft && !open.threads_resolved);
         // Still running, but already known to fail. A job that may fail does not count.
         let running = open.pipeline.as_ref().unwrap();
         assert_eq!(running.phase(), Phase::Active);
@@ -1112,14 +1074,6 @@ mod tests {
             running.failed[0].url,
             "https://gitlab.example.com/group/sub/app/-/jobs/9"
         );
-        assert_eq!(
-            open.approvals,
-            Some(Approvals {
-                given: 1,
-                required: 2,
-                left: 1
-            })
-        );
         assert_eq!(state.pipelines().count(), 1);
         assert_eq!(
             state.merge_requests[1].url, "",
@@ -1129,7 +1083,7 @@ mod tests {
         let asked = asked.lock().unwrap();
         assert_eq!(
             asked.len(),
-            5,
+            4,
             "no branch pipeline lookup while a merge request is open"
         );
         // The project path and branch cannot add path segments or parameters.
@@ -1183,11 +1137,6 @@ mod tests {
                     200,
                     r#"{"id":31,"status":"success","ref":"main",
                         "web_url":"https://gitlab.example.com/group/deploy/-/pipelines/31"}"#,
-                ),
-                (
-                    "/merge_requests/482/approvals",
-                    200,
-                    r#"{"approved_by":[]}"#,
                 ),
                 (
                     "/projects/group%2Fapp/merge_requests/482",
@@ -1411,7 +1360,6 @@ mod tests {
             conflicts: false,
             threads_resolved: true,
             pipeline: None,
-            approvals: None,
         };
         let observed = |mrs: Vec<MergeRequest>| BranchState {
             merge_requests: mrs,
