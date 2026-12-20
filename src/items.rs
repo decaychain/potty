@@ -19,6 +19,8 @@ const MAX_REMOVED_TODOS: usize = 256;
 const MAX_DETACHED: usize = 256;
 const MAX_LINKS: usize = 8;
 const MAX_HIDDEN_LINKS: usize = 64;
+const MAX_HIDDEN_TICKETS: usize = 64;
+const MAX_HIDDEN_BRANCHES: usize = 64;
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 /// Branches that many tasks pass through. Working on one says nothing about which item it is.
 const SHARED_BRANCHES: &[&str] = &["main", "master", "develop", "trunk"];
@@ -139,8 +141,14 @@ pub struct Item {
     pub borrowed_title: String,
     #[serde(default)]
     pub tickets: Vec<String>,
+    /// Tickets the user took off the item. Its sessions and branch names keep naming them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_tickets: Vec<String>,
     #[serde(default)]
     pub branches: Vec<Branch>,
+    /// Branches the user took off the item. A session may still have one checked out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_branches: Vec<Branch>,
     #[serde(default)]
     pub members: Vec<Member>,
     #[serde(default)]
@@ -159,7 +167,9 @@ pub struct Item {
     /// The user's choice of stage. Without one it follows from what is known; see `stage`.
     #[serde(default)]
     pub stage: Option<Stage>,
-    #[serde(default)]
+    /// Only read, from files of versions that hid a closed item instead of deleting it, and
+    /// false once read; see `Snapshot::migrate`.
+    #[serde(default, skip_serializing)]
     pub closed: bool,
     /// Kept in the panel's dock, with all its sessions, instead of in the list.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -188,9 +198,7 @@ impl Item {
         }
     }
     pub fn stage(&self) -> Stage {
-        if self.closed {
-            Stage::Done
-        } else if let Some(stage) = self.stage {
+        if let Some(stage) = self.stage {
             stage
         } else if self.members.is_empty() {
             Stage::Planned
@@ -267,18 +275,35 @@ impl Item {
         let excess = self.hidden_links.len().saturating_sub(MAX_HIDDEN_LINKS);
         self.hidden_links.drain(..excess);
     }
+    /// Whether a ticket may be added: there is room, and the user did not take it off.
+    fn lacks_ticket(&self, key: &str) -> bool {
+        self.tickets.len() < MAX_TICKETS
+            && !self.tickets.iter().any(|t| t == key)
+            && !self.hidden_tickets.iter().any(|t| t == key)
+    }
+    fn lacks_branch(&self, branch: &Branch) -> bool {
+        self.branches.len() < MAX_BRANCHES
+            && !self.branches.contains(branch)
+            && !self.hidden_branches.contains(branch)
+    }
     fn valid(&self) -> bool {
+        let ticket = |t: &String| !t.is_empty() && text(t, 64);
+        let branch =
+            |b: &Branch| text(&b.repo, 4400) && !b.branch.is_empty() && text(&b.branch, 256);
         !self.id.is_empty()
             && self.id.len() <= 128
             && text(&self.name, 120)
             && text(&self.borrowed_title, 120)
             && self.tickets.len() <= MAX_TICKETS
-            && self.tickets.iter().all(|t| !t.is_empty() && text(t, 64))
+            && self.hidden_tickets.len() <= MAX_HIDDEN_TICKETS
+            && self.tickets.iter().chain(&self.hidden_tickets).all(ticket)
             && self.branches.len() <= MAX_BRANCHES
+            && self.hidden_branches.len() <= MAX_HIDDEN_BRANCHES
             && self
                 .branches
                 .iter()
-                .all(|b| text(&b.repo, 4400) && !b.branch.is_empty() && text(&b.branch, 256))
+                .chain(&self.hidden_branches)
+                .all(branch)
             && self.links.len() <= MAX_LINKS
             && self.hidden_links.len() <= MAX_HIDDEN_LINKS
             && self.links.iter().chain(&self.hidden_links).all(Link::valid)
@@ -307,7 +332,7 @@ impl Item {
             .into_iter()
             .chain(self.branches.iter().map(|b| &b.branch));
         for key in sources.flat_map(|s| tickets(s)) {
-            if !self.tickets.contains(&key) && self.tickets.len() < MAX_TICKETS {
+            if self.lacks_ticket(&key) {
                 self.tickets.push(key);
             }
         }
@@ -405,11 +430,54 @@ impl Snapshot {
     pub fn item_of(&self, session: &Session) -> Option<&Item> {
         self.items.values().find(|item| item.has(session))
     }
-    /// Whether another open item has this branch, so that it is not this one's to show.
+    /// Whether another item has this branch, so that it is not this one's to show.
     fn taken(&self, branch: &Branch, by: &str) -> bool {
         self.items
             .values()
-            .any(|item| !item.closed && item.id != by && item.branches.contains(branch))
+            .any(|item| item.id != by && item.branches.contains(branch))
+    }
+
+    /// Closing an item used to hide it, and it now deletes it. So the ones closed before are
+    /// deleted, except those kept in the dock: they were still in use, and stay there as Done.
+    fn migrate(&mut self) {
+        let closed = |item: &&Item| item.closed && !item.docked;
+        let gone: Vec<String> = self
+            .items
+            .values()
+            .filter(closed)
+            .map(|i| i.id.clone())
+            .collect();
+        for id in gone {
+            self.delete(&id);
+        }
+        for item in self.items.values_mut().filter(|item| item.closed) {
+            item.closed = false;
+            item.stage = Some(Stage::Done);
+        }
+    }
+
+    /// Delete an item. Its sessions are left in no item, as if each had been taken out.
+    fn delete(&mut self, id: &str) {
+        let Some(item) = self.items.remove(id) else {
+            return;
+        };
+        for member in item.members {
+            self.detach(member.id);
+        }
+    }
+
+    /// Note that a session is in no item by the user's choice, so that an older dock mark of
+    /// its own does not move it to the dock.
+    fn detach(&mut self, session: Session) {
+        self.detached.retain(|s| s != &session);
+        self.detached.push(session.clone());
+        if !self.undocked_sessions.contains(&session) {
+            self.undocked_sessions.push(session);
+        }
+        let extra = self.detached.len().saturating_sub(MAX_DETACHED);
+        self.detached.drain(..extra);
+        let detached = &self.detached;
+        self.undocked_sessions.retain(|s| detached.contains(s));
     }
 
     /// The item a session report changes, if it changes one. A session is only ever put in an
@@ -433,15 +501,12 @@ impl Snapshot {
         let item = self.item_of(&session)?;
         let member = item.members.iter().find(|m| m.id == session)?;
         let retitled = !title.is_empty() && (member.title != title || item.untitled());
-        let moved = branch.as_ref().is_some_and(|b| {
-            !item.branches.contains(b)
-                && item.branches.len() < MAX_BRANCHES
-                && !self.taken(b, &item.id)
-        });
-        let declares = (item.tickets.len() < MAX_TICKETS
-            && declared_tickets(record)
-                .iter()
-                .any(|t| !item.tickets.contains(t)))
+        let moved = branch
+            .as_ref()
+            .is_some_and(|b| item.lacks_branch(b) && !self.taken(b, &item.id));
+        let declares = declared_tickets(record)
+            .iter()
+            .any(|t| item.lacks_ticket(t))
             || declared_todos(record).iter().any(|t| {
                 item.lacks_todo(t)
                     && (item.todos.len() < MAX_TODOS || item.todos.iter().any(|t| t.done))
@@ -468,14 +533,13 @@ impl Snapshot {
             }
         }
         if let Some(branch) = branch
-            && !item.branches.contains(&branch)
-            && item.branches.len() < MAX_BRANCHES
+            && item.lacks_branch(&branch)
         {
             item.branches.push(branch);
         }
         item.retag();
         for ticket in declared_tickets(record) {
-            if !item.tickets.contains(&ticket) && item.tickets.len() < MAX_TICKETS {
+            if item.lacks_ticket(&ticket) {
                 item.tickets.push(ticket);
             }
         }
@@ -493,7 +557,7 @@ impl Snapshot {
             let oldest = self
                 .items
                 .values()
-                .min_by_key(|item| (!item.closed, item.updated))
+                .min_by_key(|item| item.updated)
                 .map(|item| item.id.clone())
                 .unwrap();
             self.items.remove(&oldest);
@@ -554,9 +618,19 @@ pub enum Edit {
         id: String,
         stage: Option<Stage>,
     },
-    Close {
+    /// Delete an item for good. Its sessions are left in no item.
+    Delete {
         id: String,
-        closed: bool,
+    },
+    /// Take a ticket off an item, for good unless the user names it in the item's name again.
+    RemoveTicket {
+        id: String,
+        ticket: String,
+    },
+    /// Take a branch, and with it its merge requests and pipelines, off an item for good.
+    RemoveBranch {
+        id: String,
+        branch: Branch,
     },
     /// Take a merge request or pipeline an agent linked off an item, for good.
     HideLink {
@@ -613,10 +687,11 @@ impl Repository {
         }
         let mut data = String::new();
         file.take(MAX_FILE + 1).read_to_string(&mut data)?;
-        let snapshot: Snapshot = serde_json::from_str(&data).map_err(io::Error::other)?;
+        let mut snapshot: Snapshot = serde_json::from_str(&data).map_err(io::Error::other)?;
         if !snapshot.valid() {
             return Err(io::Error::other("Invalid work item file"));
         }
+        snapshot.migrate();
         Ok(Some(snapshot))
     }
 
@@ -737,19 +812,18 @@ impl Repository {
                 }
                 Edit::Detach { session } => {
                     snapshot.remove_member(session);
-                    snapshot.detached.push(session.clone());
-                    snapshot.undocked_sessions.push(session.clone());
-                    let extra = snapshot.detached.len().saturating_sub(MAX_DETACHED);
-                    snapshot.detached.drain(..extra);
-                    snapshot
-                        .undocked_sessions
-                        .retain(|s| snapshot.detached.contains(s));
+                    snapshot.detach(session.clone());
                 }
                 Edit::ClearSessionDockOverride { session } => {
                     snapshot.undocked_sessions.retain(|s| s != session);
                 }
                 Edit::Rename { id, name } => {
                     let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
+                    // A ticket the user newly names is wanted, even if they took it off before.
+                    let before = tickets(&item.name);
+                    let named = tickets(name);
+                    item.hidden_tickets
+                        .retain(|t| before.contains(t) || !named.contains(t));
                     item.name = name.trim().to_owned();
                     // Without a name of its own it takes the next title a session reports.
                     item.borrowed_title.clear();
@@ -780,14 +854,31 @@ impl Repository {
                 }
                 Edit::Stage { id, stage } => {
                     let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
-                    item.closed = *stage == Some(Stage::Done);
-                    item.stage = stage.filter(|s| *s != Stage::Done);
+                    item.stage = *stage;
                     item.updated = now;
                 }
-                Edit::Close { id, closed } => {
+                // Already deleted from another window is as good.
+                Edit::Delete { id } => snapshot.delete(id),
+                Edit::RemoveTicket { id, ticket } => {
                     let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
-                    item.closed = *closed;
-                    item.updated = now;
+                    if let Some(at) = item.tickets.iter().position(|t| t == ticket) {
+                        let ticket = item.tickets.remove(at);
+                        item.hidden_tickets.push(ticket);
+                        let excess = item.hidden_tickets.len().saturating_sub(MAX_HIDDEN_TICKETS);
+                        item.hidden_tickets.drain(..excess);
+                    }
+                }
+                Edit::RemoveBranch { id, branch } => {
+                    let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
+                    if let Some(at) = item.branches.iter().position(|b| b == branch) {
+                        let branch = item.branches.remove(at);
+                        item.hidden_branches.push(branch);
+                        let excess = item
+                            .hidden_branches
+                            .len()
+                            .saturating_sub(MAX_HIDDEN_BRANCHES);
+                        item.hidden_branches.drain(..excess);
+                    }
                 }
                 Edit::HideLink { id, link } => {
                     let item = snapshot.items.get_mut(id).ok_or_else(missing)?;
@@ -942,14 +1033,6 @@ mod tests {
         );
         assert!(!repo.observe(&second).unwrap());
         assert_eq!(only(&repo).members.len(), 1);
-        // Nor does it reopen a finished item.
-        let close = |closed| Edit::Close {
-            id: id.clone(),
-            closed,
-        };
-        repo.apply(&close(true)).unwrap();
-        assert!(!repo.observe(&second).unwrap() && only(&repo).closed);
-        repo.apply(&close(false)).unwrap();
 
         // Attached, it brings what it reported before, from any host.
         second.host = "build-host".into();
@@ -1047,12 +1130,8 @@ mod tests {
             repo.snapshot.items[&id].branches[3].repo,
             "laptop:/work/app"
         );
-        // Once that item is closed, the branch is free again.
-        repo.apply(&Edit::Close {
-            id: other,
-            closed: true,
-        })
-        .unwrap();
+        // Once that item is deleted, the branch is free again.
+        repo.apply(&Edit::Delete { id: other }).unwrap();
         assert!(repo.observe(&on("fix/other")).unwrap());
 
         // A sub-agent, or a session that may turn out to be one, changes nothing.
@@ -1312,22 +1391,127 @@ mod tests {
         assert_eq!(stage(&mut repo, Some(Stage::InReview)), Stage::InReview);
         assert_eq!(stage(&mut repo, None), Stage::InProgress);
         assert_eq!(stage(&mut repo, Some(Stage::Done)), Stage::Done);
-        assert!(only(&repo).closed);
         // The session that was already there finishing its turn does not reopen it.
         assert!(!repo.observe(&a).unwrap());
-        assert!(only(&repo).closed);
-        repo.apply(&Edit::Close {
+        assert_eq!(only(&temp.repo()).stage(), Stage::Done);
+        assert_eq!(stage(&mut repo, None), Stage::InProgress);
+    }
+
+    #[test]
+    fn deleting_an_item_leaves_its_sessions_in_none() {
+        let temp = Temp::new();
+        let mut repo = temp.repo();
+        let (a, b) = (
+            session("a", "laptop", "feature/one"),
+            session("b", "laptop", "main"),
+        );
+        let id = assign(&mut repo, &a, None);
+        assign(&mut repo, &b, Some(&id));
+        let kept = assign(&mut repo, &session("c", "laptop", "feature/two"), None);
+        repo.apply(&Edit::Dock {
             id: id.clone(),
-            closed: false,
+            docked: true,
         })
         .unwrap();
-        assert_eq!(only(&repo).stage(), Stage::InProgress);
-        repo.apply(&Edit::Close {
+        let delete = Edit::Delete { id: id.clone() };
+        repo.apply(&delete).unwrap();
+        assert_eq!(only(&repo).id, kept);
+        // They are not docked on their own by a mark from before they joined the item.
+        for record in [&a, &b] {
+            let session = Session::of(record);
+            assert!(repo.snapshot.item_of(&session).is_none());
+            assert!(repo.snapshot.undocked_sessions.contains(&session));
+        }
+        // Nothing they report brings the item back, and they can join another.
+        assert!(!repo.observe(&titled(a.clone(), "Still at it")).unwrap());
+        assert_eq!(temp.repo().snapshot, repo.snapshot);
+        repo.apply(&delete).unwrap();
+        assign(&mut repo, &a, Some(&kept));
+        assert_eq!(only(&repo).members.len(), 2);
+        assert!(repo.snapshot.undocked_sessions == [Session::of(&b)]);
+    }
+
+    #[test]
+    fn items_closed_by_an_older_version_are_deleted_unless_docked() {
+        let temp = Temp::new();
+        let mut repo = temp.repo();
+        let a = session("a", "laptop", "feature/one");
+        let hidden = assign(&mut repo, &a, None);
+        let docked = assign(&mut repo, &session("b", "laptop", "feature/two"), None);
+        let open = assign(&mut repo, &session("c", "laptop", "feature/three"), None);
+        drop(repo);
+        // What v0.4.23 stored for a closed item, docked or not.
+        let path = temp.0.join("items.json");
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        stored["items"][&hidden]["closed"] = true.into();
+        stored["items"][&docked]["closed"] = true.into();
+        stored["items"][&docked]["docked"] = true.into();
+        std::fs::write(&path, stored.to_string()).unwrap();
+
+        let repo = temp.repo();
+        let items = &repo.snapshot.items;
+        assert_eq!(items.len(), 2);
+        assert!(items[&docked].docked && items[&docked].stage == Some(Stage::Done));
+        assert_eq!(items[&open].stage(), Stage::InProgress);
+        assert!(repo.snapshot.item_of(&Session::of(&a)).is_none());
+        let stored = std::fs::read_to_string(&path).unwrap();
+        assert!(!stored.contains("closed"), "{stored}");
+    }
+
+    #[test]
+    fn tickets_and_branches_the_user_removes_stay_removed() {
+        let temp = Temp::new();
+        let mut repo = temp.repo();
+        let record = declaring(
+            session("a", "laptop", "feature/PTT-128-dashboard"),
+            &["PTT-130"],
+            &[],
+        );
+        let id = assign(&mut repo, &record, None);
+        assert_eq!(only(&repo).tickets, ["PTT-128", "PTT-130"]);
+        let remove = |repo: &mut Repository, ticket: &str| {
+            repo.apply(&Edit::RemoveTicket {
+                id: id.clone(),
+                ticket: ticket.into(),
+            })
+            .unwrap();
+        };
+        // Neither the session declaring it again nor the branch's name brings a ticket back.
+        remove(&mut repo, "PTT-130");
+        remove(&mut repo, "PTT-128");
+        assert!(!repo.observe(&record).unwrap());
+        repo.observe(&titled(record.clone(), "PTT-128 again"))
+            .unwrap();
+        assert!(only(&temp.repo()).tickets.is_empty());
+        // Naming it in the item's name does; a name that only keeps it does not.
+        let rename = |repo: &mut Repository, name: &str| {
+            repo.apply(&Edit::Rename {
+                id: id.clone(),
+                name: name.into(),
+            })
+            .unwrap();
+        };
+        rename(&mut repo, "PTT-128 dashboard");
+        assert_eq!(only(&repo).tickets, ["PTT-128"]);
+        remove(&mut repo, "PTT-128");
+        rename(&mut repo, "PTT-128 new dashboard");
+        assert!(only(&repo).tickets.is_empty());
+
+        // A branch goes the same way, though the session still has it checked out, and is
+        // then free for another item.
+        let branch = only(&repo).branches[0].clone();
+        repo.apply(&Edit::RemoveBranch {
             id: id.clone(),
-            closed: true,
+            branch: branch.clone(),
         })
         .unwrap();
-        assert_eq!(only(&repo).stage(), Stage::Done);
+        assert!(!repo.observe(&record).unwrap());
+        assert!(only(&temp.repo()).branches.is_empty());
+        let other = session("b", "laptop", "feature/PTT-128-dashboard");
+        let other = assign(&mut repo, &other, None);
+        assert_eq!(repo.snapshot.items[&other].branches, [branch]);
+        assert_eq!(temp.repo().snapshot, repo.snapshot);
     }
 
     #[test]
@@ -1348,17 +1532,12 @@ mod tests {
         assert!(only(&repo).docked && only(&repo).members.len() == 2);
         dock(&mut repo, false);
         assert!(!only(&repo).docked);
-        // A finished item can be docked like any other, and closing a docked one leaves it.
-        let close = |repo: &mut Repository, closed| {
-            let id = id.clone();
-            repo.apply(&Edit::Close { id, closed }).unwrap();
-        };
-        close(&mut repo, true);
+        // A finished item can be docked like any other, and stays an item.
+        let stage = Some(Stage::Done);
+        let id = id.clone();
+        repo.apply(&Edit::Stage { id, stage }).unwrap();
         dock(&mut repo, true);
-        assert!(only(&temp.repo()).docked && only(&repo).closed);
-        close(&mut repo, false);
-        close(&mut repo, true);
-        assert!(only(&repo).docked);
+        assert!(only(&temp.repo()).docked && only(&repo).stage() == Stage::Done);
     }
 
     #[test]

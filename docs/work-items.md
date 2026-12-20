@@ -39,8 +39,9 @@ Membership is sticky: a session stays in its item whatever branch it moves to. E
 member works on is added to the item, which is how an item comes to own one or several, except
 for
 
-- `main`, `master`, `develop` and `trunk`, which many tasks pass through, and
-- a branch that another open item already has.
+- `main`, `master`, `develop` and `trunk`, which many tasks pass through,
+- a branch that another item already has, and
+- a branch you [took off the item](#the-items-view).
 
 Two checkouts are the same repository when their `origin` URLs name the same host and path,
 whatever the scheme, user name or `.git` suffix. A repository without an `origin` is identified
@@ -58,7 +59,7 @@ act next. It is the first of these that applies:
 2. **CI failed**, **Pipeline canceled** or **Pipeline passed**: that result is ready for you to
    pass to an agent. With several, the worst is named.
 3. **Agent working**.
-4. **Done**, if you closed the item.
+4. **Done**, if you set the item's stage to Done.
 5. What [GitLab shows](#observed-state): CI failed, CI failing, Waiting on CI, and so on.
 6. What idle sessions [declared](#what-agents-declare) they wait for: **Waiting on CI**,
    **Waiting on reviewer**, or **Waiting**.
@@ -67,6 +68,16 @@ act next. It is the first of these that applies:
 The card then lists, when there are any: merge requests and pipelines, lines such as
 `Claude waits on a pipeline: e2e suite`, and your to-dos as a checklist. Tick one off when you
 have done it; the cross beside it removes it, ticked off or not.
+
+Everything else on the card that is not part of the work can be taken off the same way, and
+does not come back however often a session names it again:
+
+- The cross after a ticket removes the ticket. Naming it in the item's name with **Rename**
+  brings it back.
+- The cross after a branch removes the branch, and with it its merge requests and pipelines.
+  The branch is then free for another item.
+- The cross at the end of a merge request's or pipeline's line removes the branch it was found
+  through, or hides it if an agent [linked](#links-agents-give) it.
 
 A session takes two lines here: a dot in the color of its state with its title and state, then
 what comes next and when it last reported. The dot is filled while the session works, needs you
@@ -82,9 +93,12 @@ Items with live sessions come first, in session order; the others follow, most r
 first. The **All / Needs you / Ready** filters apply to sessions, and with one active only items
 with matching sessions are shown.
 
-An unfolded card offers **Rename**, **Add to-do**, **Stage**, a dock control and **Close item**. **New item**,
-to the right of the filters, creates an empty item to assign sessions to. **Show closed items** in the panel's `...`
-menu lists closed items again, so one closed by mistake can be reopened.
+An unfolded card offers **Rename**, **Add to-do**, **Stage**, a dock control and **Delete item**.
+**New item**, to the right of the filters, creates an empty item to assign sessions to.
+
+**Delete item** asks first, then removes the item for good, with its to-dos, tickets and links.
+Its sessions are kept and listed under **Unassigned**. For work that is finished but that you
+still want to see, set the stage to Done and [dock the item](#docking-an-item) instead.
 
 ### Docking an item
 
@@ -99,15 +113,14 @@ answered, else the most recently active. The up control returns the item to the 
 
 A docked item stays docked when its sessions change state, when another session joins it, and
 across restarts. To-dos, nudge offers and merge request lines are not shown in the dock, only
-their effect on the label. A closed item can be docked too, and shows **Done**. Restoring a closed
-item turns on **Show closed items**, so that it is listed even without a live session. The state
-is stored with the item, so all your local windows share it.
+their effect on the label. An item you set to Done can be docked too, and shows **Done**. The
+state is stored with the item, so all your local windows share it.
 
 A pending **Tell Claude** or **Tell Codex** offer changes the dock label to the pipeline's result.
 Restore the item to pass on or dismiss the pipeline result.
 
-A session you docked before you assigned it to an item is listed under that item. Taking a session out of its item with **No item**
-returns it to the list, not to the dock. That choice is remembered locally, including across
+A session you docked before you assigned it to an item is listed under that item. Taking a session out of its item with **No item**,
+or deleting its item, returns it to the list, not to the dock. That choice is remembered locally, including across
 restarts, and needs no connection to a remote host. Its older session dock marks are ignored
 until you explicitly dock it again. If its host can be reached, the mark is also cleared there;
 otherwise it remains and still applies to a later conversation in the same pane.
@@ -122,13 +135,17 @@ Without a choice from you, the stage follows from what is known:
 | In progress | A member session, and no merge request out of draft |
 | In review | A merge request of one of its branches is open and not a draft |
 | Verifying | A merge request was merged, none is open, and a to-do for you is still open |
-| Done | Merged with nothing left for you, or you closed the item |
+| Done | Merged with nothing left for you |
 
 In review, Verifying and the merged form of Done need [observed state](#observed-state);
 without it, set them by hand with **Stage**. **Automatic** hands the stage back. An item that
-reaches Done through a merge is not closed: it stays listed, showing Done, until you close it.
-Closing an item and setting it to Done by hand are the same thing. A closed item stays listed
-while one of its sessions is still listed, and is hidden after that. It still owns its branches.
+is Done, through a merge or by your choice, stays listed and keeps its branches until you
+delete it. One you set to Done yourself asks for nothing more: its label says **Done** unless
+an agent works or needs you, whatever to-dos and pipelines are still open.
+
+Versions up to 0.4.23 had **Close item**, which hid an item instead of deleting it. Items
+closed there are deleted the first time a newer version starts, except those in the dock, which
+stay there as Done.
 
 ## What agents declare
 
@@ -270,7 +287,7 @@ is not `https://` are errors, shown at the top of the panel.
 
 ### What is shown
 
-For each branch of an open item whose repository is on a configured GitLab host:
+For each branch of an item whose repository is on a configured GitLab host:
 
 - one line per merge request with that source branch that is open or merged (at most three),
   such as `!482  pipeline running  open threads`. The number links to the
@@ -297,8 +314,8 @@ that look through the whole message; from older ones only its first 1600 charact
 
 They are shown like the item's own, with `on <branch>` for a pipeline. One that a branch of the
 item shows already is not repeated, and a pipeline gives way to a newer one for the same branch
-or merge request. If an agent linked something that is not part of the work, right-click its
-number and choose **Stop showing this**; it does not come back.
+or merge request. If an agent linked something that is not part of the work, the cross at the
+end of its line hides it; it does not come back.
 
 An open linked merge request counts for the [stage](#stages). A merged one counts only if its
 title or source branch names one of the item's tickets, because the agent may only have mentioned
@@ -323,8 +340,8 @@ item's sessions declared or did last; **Waiting on reviewer** comes from there.
 ### How it asks
 
 A background thread polls. An item with a listed session is refreshed every 45 seconds, any
-other open item every 5 minutes, and a branch with a running pipeline every 20 seconds.
-**Refresh GitLab and JIRA** in the panel's `...` menu asks again at once. Closed items are not polled. A branch costs
+other item every 5 minutes, and a branch with a running pipeline every 20 seconds.
+**Refresh GitLab and JIRA** in the panel's `...` menu asks again at once. A branch costs
 one request, plus one per open merge request, or one more without any. A link costs one, and one
 to a finished pipeline is asked about every 5 minutes. A
 running or failed pipeline costs two more, for its failed jobs. A ticket costs one.
@@ -351,8 +368,9 @@ newest stored state.
 The file holds item names, ticket keys, repository identities, branch names, the numbers of
 linked merge requests and pipelines, to-do texts, and
 for each member the host, agent, session ID and last briefing title. Each item also remembers the
-last 256 to-do texts that were removed or dropped to make room. Up to 512 items are kept; beyond that the
-longest-untouched closed item is dropped first. An unreadable or invalid file is reported in the
+last 256 to-do texts that were removed or dropped to make room, and the last 64 tickets, branches
+and links you took off it. Up to 512 items are kept; beyond that the
+longest-untouched item is dropped first. An unreadable or invalid file is reported in the
 panel and never overwritten.
 
 To turn the feature off, set this **top-level** option in `$XDG_CONFIG_HOME/potty/potty.toml`

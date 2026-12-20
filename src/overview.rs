@@ -310,7 +310,8 @@ pub struct Overview {
     /// The item with an open text field, the draft, and whether it is a new to-do (else the
     /// item's name).
     item_editor: Option<(String, String, bool)>,
-    show_closed: bool,
+    /// The item the user asked to delete and has yet to confirm.
+    item_delete: Option<String>,
     item_editor_visible: bool,
 }
 
@@ -373,6 +374,7 @@ impl Overview {
                 self.view = View::Current;
             }
             self.item_editor = None;
+            self.item_delete = None;
             self.nudges.clear();
             self.collapsed_items.clear();
             self.actions.retain(|a| {
@@ -863,16 +865,14 @@ impl Overview {
                     if !self.demo {
                         ui.checkbox(&mut self.show_ended, "Show ended sessions");
                     }
-                    if self.items.is_some() {
-                        ui.checkbox(&mut self.show_closed, "Show closed items");
-                        if !(self.observed_branches.is_empty()
+                    if self.items.is_some()
+                        && !(self.observed_branches.is_empty()
                             && self.observed_links.is_empty()
                             && self.observed_tickets.is_empty())
-                            && ui.button("Refresh GitLab and JIRA").clicked()
-                        {
-                            self.actions.push(OverviewAction::RefreshObserved);
-                            ui.close();
-                        }
+                        && ui.button("Refresh GitLab and JIRA").clicked()
+                    {
+                        self.actions.push(OverviewAction::RefreshObserved);
+                        ui.close();
                     }
                     if self.demo && ui.button("Reset sample sessions").clicked() {
                         self.dismissed.clear();
@@ -1304,12 +1304,6 @@ impl Overview {
         self.search.clear();
         self.filter = Filter::All;
         self.collapsed_items.remove(id);
-        // Restored, a closed item without a live session would otherwise vanish.
-        self.show_closed |= self
-            .items
-            .as_ref()
-            .and_then(|s| s.items.get(id))
-            .is_some_and(|item| item.closed);
         self.reveal_work_item = Some(id.to_owned());
     }
 
@@ -2124,15 +2118,13 @@ impl Overview {
         {
             self.reveal_work_item = Some((*id).to_owned());
         }
-        // Items with live sessions keep the session order; the rest follow, newest first. A
-        // closed item stays listed for as long as one of its sessions is.
+        // Items with live sessions keep the session order; the rest follow, newest first.
         let mut order: Vec<&potty::items::Item> = snapshot
             .items
             .values()
             .filter(|item| {
                 !item.docked
-                    && (groups.contains_key(item.id.as_str())
-                        || ((!item.closed || self.show_closed) && self.filter == Filter::All))
+                    && (groups.contains_key(item.id.as_str()) || self.filter == Filter::All)
             })
             .collect();
         order.sort_by_key(|item| match groups.get(item.id.as_str()) {
@@ -2226,7 +2218,9 @@ impl Overview {
         let blue = crate::chrome_blue();
         // Who has to act next, as far as the sessions (sub-agents included) can tell.
         let observed = self.observed_for(item);
-        let waiting = if item.closed {
+        // Set to Done by hand, an item asks for nothing more, whatever is still open on it.
+        let done = item.stage == Some(potty::items::Stage::Done);
+        let waiting = if done {
             None
         } else {
             let states: Vec<_> = observed.iter().map(|o| &o.state).collect();
@@ -2248,18 +2242,15 @@ impl Overview {
             (Outcome::Passed, "Pipeline passed", chrome_warn()),
         ]
         .into_iter()
-        .find(|(outcome, ..)| !item.closed && offers(*outcome));
-        if has(State::NeedsYou)
-            || (!item.closed && item.open_todos() > 0)
-            || waits(Some(WaitOn::User))
-        {
+        .find(|(outcome, ..)| !done && offers(*outcome));
+        if has(State::NeedsYou) || (!done && item.open_todos() > 0) || waits(Some(WaitOn::User)) {
             // Something only the user can do is open, whatever the agents are up to.
             ("Needs you", chrome_warn())
         } else if let Some((_, label, color)) = offered {
             (label, color)
         } else if has(State::Working) {
             ("Agent working", chrome_accent())
-        } else if item.closed {
+        } else if done {
             ("Done", WorkState::Finished.color())
         } else if let Some(waiting) = waiting {
             // With no agent busy, what the services show says more than "response ready".
@@ -2392,44 +2383,72 @@ impl Overview {
                                     .observed_tickets
                                     .get(ticket)
                                     .filter(|state| state.error.is_none());
-                                // The status sits closer to its ticket than to the next thing.
-                                let gap = if state.is_some() { 4.0 } else { 8.0 };
-                                ui.spacing_mut().item_spacing.x = gap;
-                                self.ticket_name(ui, ticket);
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                let Some(state) = state else {
-                                    continue;
-                                };
-                                ui.label(egui::RichText::new(&state.status).small().color(
-                                    if state.done {
-                                        WorkState::Finished.color()
-                                    } else {
-                                        chrome_muted()
-                                    },
-                                ));
+                                let mut width = small_width(ui, ticket);
+                                if let Some(state) = state {
+                                    width += CHIP_GAP + small_width(ui, &state.status);
+                                }
+                                let remove = format!("Remove {ticket} from this item");
+                                let removed = chip(ui, width, &remove, |ui| {
+                                    self.ticket_name(ui, ticket);
+                                    let Some(state) = state else {
+                                        return;
+                                    };
+                                    ui.label(egui::RichText::new(&state.status).small().color(
+                                        if state.done {
+                                            WorkState::Finished.color()
+                                        } else {
+                                            chrome_muted()
+                                        },
+                                    ));
+                                });
+                                if removed {
+                                    edit = Some(Edit::RemoveTicket {
+                                        id: item.id.clone(),
+                                        ticket: ticket.clone(),
+                                    });
+                                }
                             }
                             for branch in &item.branches {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&branch.branch)
-                                            .small()
-                                            .color(chrome_magenta()),
+                                let width = small_width(ui, &branch.branch);
+                                let remove = format!(
+                                    "Remove branch {} and its merge requests from this item",
+                                    branch.branch
+                                );
+                                let removed = chip(ui, width, &remove, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&branch.branch)
+                                                .small()
+                                                .color(chrome_magenta()),
+                                        )
+                                        .truncate(),
                                     )
-                                    .truncate(),
-                                )
-                                .on_hover_text(format!("{} in {}", branch.branch, branch.repo));
+                                    .on_hover_text(format!("{} in {}", branch.branch, branch.repo));
+                                });
+                                if removed {
+                                    edit = Some(Edit::RemoveBranch {
+                                        id: item.id.clone(),
+                                        branch: branch.clone(),
+                                    });
+                                }
                             }
                         });
                     }
                     for seen in &observed {
-                        if observed_lines(ui, seen)
-                            && let Some(link) = &seen.link
-                        {
-                            edit = Some(Edit::HideLink {
-                                id: item.id.clone(),
-                                link: link.clone(),
-                            });
+                        if !observed_lines(ui, seen) {
+                            continue;
                         }
+                        let id = item.id.clone();
+                        edit = Some(match &seen.link {
+                            Some(link) => Edit::HideLink {
+                                id,
+                                link: link.clone(),
+                            },
+                            None => Edit::RemoveBranch {
+                                id,
+                                branch: seen.branch.clone(),
+                            },
+                        });
                     }
                     for record in live {
                         // A finished pipeline this session waits for: pass it on, or not.
@@ -2569,6 +2588,27 @@ impl Overview {
                         });
                         return;
                     }
+                    if self.item_delete.as_ref() == Some(&item.id) {
+                        ui.label(
+                            egui::RichText::new(
+                                "Delete this work item? Its sessions are kept, unassigned.",
+                            )
+                            .small()
+                            .color(chrome_warn()),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Delete").clicked() {
+                                edit = Some(Edit::Delete {
+                                    id: item.id.clone(),
+                                });
+                                self.item_delete = None;
+                            }
+                            if ui.small_button("Cancel").clicked() {
+                                self.item_delete = None;
+                            }
+                        });
+                        return;
+                    }
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.spacing_mut().button_padding.x = 4.0;
@@ -2585,12 +2625,7 @@ impl Overview {
                                 .into_iter()
                                 .chain(Stage::ALL.map(|s| (Some(s), s.label())));
                             for (choice, label) in choices {
-                                let current = if item.closed {
-                                    Some(Stage::Done)
-                                } else {
-                                    item.stage
-                                };
-                                if ui.radio(current == choice, label).clicked() {
+                                if ui.radio(item.stage == choice, label).clicked() {
                                     edit = Some(Edit::Stage {
                                         id: item.id.clone(),
                                         stage: choice,
@@ -2609,13 +2644,13 @@ impl Overview {
                                 docked: true,
                             });
                         }
-                        let label = if item.closed { "Reopen" } else { "Close item" };
-                        align_right(ui, label);
-                        if ui.small_button(label).clicked() {
-                            edit = Some(Edit::Close {
-                                id: item.id.clone(),
-                                closed: !item.closed,
-                            });
+                        align_right(ui, "Delete item");
+                        if ui
+                            .small_button("Delete item")
+                            .on_hover_text("Delete this work item; its sessions are kept")
+                            .clicked()
+                        {
+                            self.item_delete = Some(item.id.clone());
                         }
                     });
                 });
@@ -2625,6 +2660,7 @@ impl Overview {
                 self.collapsed_items.remove(&item.id);
             } else {
                 self.collapsed_items.insert(item.id.clone());
+                self.item_delete.take_if(|id| id == &item.id);
             }
         }
         if self.reveal_work_item.as_ref() == Some(&item.id) {
@@ -2648,6 +2684,14 @@ impl Overview {
         );
         if let Some(editor) = editor.filter(|_| !stop_editing) {
             self.item_editor = Some(editor);
+        }
+        if matches!(edit, Some(Edit::Delete { .. })) {
+            // As when a session is taken out of its item: a dock mark of its own from before
+            // must not move it to the dock now.
+            for record in live.iter().filter(|r| r.parent.is_none()) {
+                self.clear_dock_mark(&record.key());
+            }
+            self.collapsed_items.remove(&item.id);
         }
         if let Some(edit) = edit {
             self.actions.push(OverviewAction::Item(edit));
@@ -2698,7 +2742,6 @@ impl Overview {
         let mut choices: Vec<_> = snapshot
             .items
             .values()
-            .filter(|item| !item.closed || current.as_ref() == Some(&item.id))
             .map(|item| (item.updated, item.id.clone(), item.title().to_owned()))
             .collect();
         choices.sort_by_key(|(updated, ..)| std::cmp::Reverse(*updated));
@@ -3104,7 +3147,8 @@ fn merge_request_detail(mr: &potty::services::MergeRequest) -> String {
 
 /// One line per merge request of a branch that is open or merged; without an open one, the
 /// branch's own pipeline. Failed jobs follow on a line of their own. A failure to ask is shown
-/// in their place. Returns whether the user asked to stop showing this.
+/// in their place. The first line has the control that takes all of it off the item; returns
+/// whether the user used it.
 fn observed_lines(ui: &mut egui::Ui, seen: &Observed) -> bool {
     use potty::services::{Phase, Pipeline};
     let Observed {
@@ -3114,21 +3158,15 @@ fn observed_lines(ui: &mut egui::Ui, seen: &Observed) -> bool {
         ..
     } = seen;
     let small = |text: String, color| egui::RichText::new(text).small().color(color);
-    let hide = std::cell::Cell::new(false);
-    // Only what an agent linked can be taken off; a branch belongs to the item.
-    let removable = |response: egui::Response| {
-        if linked.is_none() {
-            return;
-        }
-        response
-            .on_hover_text("Linked by an agent. Right-click to stop showing it.")
-            .context_menu(|ui| {
-                if ui.button("Stop showing this").clicked() {
-                    hide.set(true);
-                    ui.close();
-                }
-            });
+    let what = match linked {
+        Some(_) => "Remove this from the item; an agent linked it".to_owned(),
+        None => format!(
+            "Remove branch {} and its merge requests from this item",
+            branch.branch
+        ),
     };
+    let mut remove = Some(what.as_str());
+    let mut removed = false;
     let link = |ui: &mut egui::Ui, text: String, url: &str, color| {
         if url.is_empty() {
             ui.label(small(text, color))
@@ -3176,15 +3214,10 @@ fn observed_lines(ui: &mut egui::Ui, seen: &Observed) -> bool {
         } else {
             format!("{} in {}", branch.branch, branch.repo)
         };
-        removable(
-            ui.add(
-                egui::Label::new(small(format!("{name}{error}"), chrome_error()))
-                    .sense(egui::Sense::click())
-                    .truncate(),
-            )
-            .on_hover_text(format!("{place}: {error}")),
-        );
-        return hide.get();
+        return removable_line(ui, remove, |ui| {
+            ui.add(egui::Label::new(small(format!("{name}{error}"), chrome_error())).truncate())
+                .on_hover_text(format!("{place}: {error}"));
+        });
     }
     let shown = state
         .merge_requests
@@ -3192,12 +3225,10 @@ fn observed_lines(ui: &mut egui::Ui, seen: &Observed) -> bool {
         .filter(|mr| mr.open() || mr.state == "merged")
         .take(3);
     for mr in shown {
-        ui.horizontal(|ui| {
+        removed |= removable_line(ui, remove.take(), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            removable(
-                link(ui, format!("!{}", mr.iid), &mr.url, crate::chrome_blue())
-                    .on_hover_text(&mr.title),
-            );
+            link(ui, format!("!{}", mr.iid), &mr.url, crate::chrome_blue())
+                .on_hover_text(&mr.title);
             let pipeline = mr.pipeline.as_ref().filter(|_| mr.open());
             if let Some(pipeline) = pipeline {
                 link(ui, pipeline.label().into(), &pipeline.url, tone(pipeline))
@@ -3214,14 +3245,10 @@ fn observed_lines(ui: &mut egui::Ui, seen: &Observed) -> bool {
         }
     }
     if let Some(pipeline) = &state.pipeline {
-        ui.horizontal(|ui| {
+        removed |= removable_line(ui, remove.take(), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            removable(link(
-                ui,
-                format!("#{}", pipeline.id),
-                &pipeline.url,
-                crate::chrome_blue(),
-            ));
+            let name = format!("#{}", pipeline.id);
+            link(ui, name, &pipeline.url, crate::chrome_blue());
             link(ui, pipeline.label().into(), &pipeline.url, tone(pipeline));
             let on = match branch.branch.strip_prefix("refs/merge-requests/") {
                 Some(rest) => format!("on !{}", rest.split('/').next().unwrap_or_default()),
@@ -3232,7 +3259,61 @@ fn observed_lines(ui: &mut egui::Ui, seen: &Observed) -> bool {
         });
         failed_jobs(ui, pipeline);
     }
-    hide.get()
+    removed
+}
+
+/// A line of an item's card. If `remove` names one, a control at its right end takes what the
+/// line shows off the item. Returns whether that was clicked.
+fn removable_line(
+    ui: &mut egui::Ui,
+    remove: Option<&str>,
+    line: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let Some(remove) = remove else {
+        ui.horizontal(line);
+        return false;
+    };
+    let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        let clicked = remove_button(ui, remove).clicked();
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), line);
+        clicked
+    })
+    .inner
+}
+
+/// Between a ticket and its status.
+const CHIP_GAP: f32 = 4.0;
+
+/// How wide a small text is drawn.
+fn small_width(ui: &egui::Ui, text: &str) -> f32 {
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    ui.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(text.to_owned(), font, egui::Color32::PLACEHOLDER)
+            .size()
+            .x
+    })
+}
+
+/// A ticket or branch in a wrapping row, `width` wide, with a remove control that stays beside
+/// it when the row wraps. Returns whether that was clicked.
+fn chip(ui: &mut egui::Ui, width: f32, remove: &str, name: impl FnOnce(&mut egui::Ui)) -> bool {
+    // A little to spare, so that rounding cannot truncate the name.
+    let width = (width + REMOVE_WIDTH + 2.0).min(ui.max_rect().width());
+    let size = egui::vec2(width, ui.spacing().interact_size.y);
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let clicked = remove_button(ui, remove).clicked();
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = CHIP_GAP;
+            name(ui);
+        });
+        clicked
+    })
+    .inner
 }
 
 /// The dock (down) or restore (up) control for `what`. `height` is that of the row it is in.
@@ -3286,10 +3367,13 @@ fn item_box_stroke() -> egui::Stroke {
 /// Above and below an item's to-do list, on top of the usual spacing.
 const TODO_PADDING: f32 = 5.0;
 
+const REMOVE_WIDTH: f32 = 18.0;
+
 /// A small cross, as tall as a line of text.
 fn remove_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let height = ui.spacing().interact_size.y;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, height), egui::Sense::click());
+    let size = egui::vec2(REMOVE_WIDTH, height);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
     });
@@ -4929,10 +5013,10 @@ mod tests {
         shown(&mut overview);
         assert!(overview.reveal_work_item.is_none(), "scrolled to and done");
 
-        // A closed item is docked the same way. Restored without any session left, it is
-        // listed with the closed items and not lost.
+        // An item set to Done is docked the same way. Restored without any session left, it
+        // is listed and not lost.
         let item = snapshot.items.get_mut("one").unwrap();
-        item.closed = true;
+        item.stage = Some(potty::items::Stage::Done);
         overview.set_items(Some(snapshot.clone()));
         overview.store.records.get_mut(&b).unwrap().state = State::ResponseReady;
         assert_eq!(controls(&shown(&mut overview), true).len(), 1);
@@ -4948,7 +5032,7 @@ mod tests {
         overview.set_items(Some(snapshot.clone()));
         assert!(text(&shown(&mut overview), "New dashboard").is_some());
         let item = snapshot.items.get_mut("one").unwrap();
-        (item.closed, item.members) = (false, members);
+        (item.stage, item.members) = (None, members);
         overview.set_items(Some(snapshot.clone()));
 
         // A session docked before it joined the item is listed with the item all the same, and
@@ -5065,7 +5149,7 @@ mod tests {
                     .unwrap_or_else(|| panic!("Missing {text} at {window}/{font}"))
             };
             for labels in [
-                &["Rename", "Add to-do", "Stage", "Close item"][..],
+                &["Rename", "Add to-do", "Stage", "Delete item"][..],
                 &["Item", "Dismiss"],
                 &["All 1", "Needs you 0", "Ready 0", "New item"],
             ] {
@@ -5083,7 +5167,7 @@ mod tests {
                     assert!(pair[0].right() < pair[1].left(), "{labels:?}: {places:?}");
                 }
             }
-            for label in ["New item", "Close item", "Dismiss"] {
+            for label in ["New item", "Delete item", "Dismiss"] {
                 let right = place(label).right();
                 assert!(right <= window, "{label} is cut off at {window}/{font}");
                 assert!(
@@ -5249,11 +5333,11 @@ mod tests {
                 "{labels:?} sit at {centers:?}"
             );
         };
-        same_line(&["Rename", "Add to-do", "Stage", "Close item"]);
+        same_line(&["Rename", "Add to-do", "Stage", "Delete item"]);
         same_line(&["All 3", "Needs you 0", "Ready 0", "New item"]);
         assert!(
             find(&output, "New item").unwrap().right()
-                > find(&output, "Close item").unwrap().right() - 4.0,
+                > find(&output, "Delete item").unwrap().right() - 4.0,
             "New item is at the right edge"
         );
         // The sub-agent's state counts for the item it works in.
@@ -5334,16 +5418,26 @@ mod tests {
 
         // The card's actions and the session's item menu ask for edits; they do not apply them.
         overview.actions.clear();
-        let closes = find(&output, "Close item").unwrap();
+        let deletes = find(&output, "Delete item").unwrap();
         assert!(
-            closes.top() < top(&output, "Task a"),
+            deletes.top() < top(&output, "Task a"),
             "the first card is the live one"
         );
-        click(&mut overview, "Close item");
+        // Deleting cannot be undone, so it is asked about first.
+        click(&mut overview, "Delete item");
+        assert!(overview.actions.is_empty());
+        let asked = "Delete this work item? Its sessions are kept, unassigned.";
+        assert!(find(&shown(&mut overview), asked).is_some());
+        click(&mut overview, "Cancel");
+        assert!(find(&shown(&mut overview), asked).is_none() && overview.actions.is_empty());
+        click(&mut overview, "Delete item");
+        shown(&mut overview);
+        click(&mut overview, "Delete");
         assert!(matches!(
             overview.actions.pop(),
-            Some(OverviewAction::Item(Edit::Close { id, closed: true })) if id == "one"
+            Some(OverviewAction::Item(Edit::Delete { id })) if id == "one"
         ));
+        assert!(find(&shown(&mut overview), asked).is_none());
         click(&mut overview, "Rename");
         let output = shown(&mut overview);
         assert!(
@@ -5360,14 +5454,13 @@ mod tests {
             Some(OverviewAction::Item(Edit::Create { .. }))
         ));
 
-        // A closed item stays listed while one of its sessions is; an idle closed one does not.
+        // An item set to Done stays listed, with or without a session, until it is deleted.
         for item in snapshot.items.values_mut() {
-            item.closed = true;
+            item.stage = Some(potty::items::Stage::Done);
         }
         overview.set_items(Some(snapshot));
         let output = shown(&mut overview);
-        assert!(find(&output, "Reopen").is_some());
-        assert!(find(&output, "Idle thing").is_none());
+        assert!(find(&output, "Done").is_some() && find(&output, "Idle thing").is_some());
 
         // Turned off, the panel is the plain session list again.
         overview.set_items(None);
@@ -5654,6 +5747,190 @@ mod tests {
 
     #[test]
     #[allow(deprecated)]
+    fn tickets_branches_and_merge_requests_have_a_remove_control() {
+        use potty::items::{Branch, Edit, Item, Member, Session, Snapshot};
+        use potty::services::{BranchState, Linked, MergeRequest, Update};
+        let mut overview = Overview::live();
+        overview.open = true;
+        let record = live_session("a", 1);
+        overview.locations.insert(record.key(), 1);
+        overview.store.merge(record);
+        let branch = |name: &str| Branch {
+            repo: "gitlab.example.com/group/app".into(),
+            branch: name.into(),
+        };
+        let links = potty::agent::links("https://gitlab.example.com/group/app/-/merge_requests/7");
+        let mut snapshot = Snapshot::default();
+        snapshot.items.insert(
+            "one".into(),
+            Item {
+                id: "one".into(),
+                name: "New dashboard".into(),
+                tickets: vec!["PTT-128".into(), "PTT-130".into()],
+                // The second has nothing observed: it is only a name on the card.
+                branches: vec![branch("feature/PTT-128"), branch("feature/old-attempt")],
+                links: links.clone(),
+                members: vec![Member {
+                    id: Session::of(&live_session("a", 1)),
+                    title: String::new(),
+                }],
+                created: 1,
+                updated: 1,
+                ..Item::default()
+            },
+        );
+        overview.set_items(Some(snapshot));
+        let mr = |iid: u64, source: &str| MergeRequest {
+            iid,
+            title: "Add overview screen".into(),
+            source: source.into(),
+            state: "opened".into(),
+            draft: false,
+            url: String::new(),
+            conflicts: true,
+            threads_resolved: true,
+            pipeline: None,
+        };
+        let state = |mr: MergeRequest| BranchState {
+            merge_requests: vec![mr],
+            ..Default::default()
+        };
+        overview.observed(Update::Branch(
+            branch("feature/PTT-128"),
+            state(mr(482, "feature/PTT-128")),
+        ));
+        overview.observed(Update::Link(
+            links[0].clone(),
+            Linked {
+                branch: branch("fix/other"),
+                state: state(mr(7, "fix/other")),
+            },
+        ));
+        overview.observed(Update::Ticket(
+            "PTT-130".into(),
+            potty::services::TicketState {
+                summary: "Follow-up".into(),
+                status: "In Review".into(),
+                done: false,
+                url: "https://jira.example.com/browse/PTT-130".into(),
+                error: None,
+            },
+        ));
+
+        let ctx = egui::Context::default();
+        crate::apply_chrome_style(&ctx, 13.0);
+        for width in [900.0, 300.0] {
+            let run = |overview: &mut Overview, events: Vec<egui::Event>| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 900.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        overview.show(ctx);
+                    },
+                )
+            };
+            let at = |overview: &mut Overview, text: &str| {
+                run(overview, vec![]);
+                let output = run(overview, vec![]);
+                let found = output.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == text => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                });
+                found.unwrap_or_else(|| panic!("Missing {text} at {width}"))
+            };
+            let click = |overview: &mut Overview, pos: egui::Pos2| {
+                overview.actions.clear();
+                run(overview, vec![egui::Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    run(
+                        overview,
+                        vec![egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        }],
+                    );
+                }
+                assert!(overview.collapsed_items.is_empty(), "the card stays open");
+                match overview.actions.pop() {
+                    Some(OverviewAction::Item(edit)) => edit,
+                    _ => panic!("No edit for the click at {pos:?}, {width} wide"),
+                }
+            };
+            // A ticket's and a branch's cross follow the name, on its line, wherever the row
+            // wraps; a status belongs to the ticket before it.
+            let beside = |overview: &mut Overview, text: &str| {
+                let name = at(overview, text);
+                click(overview, egui::pos2(name.right() + 11.0, name.center().y))
+            };
+            assert_eq!(
+                beside(&mut overview, "PTT-128"),
+                Edit::RemoveTicket {
+                    id: "one".into(),
+                    ticket: "PTT-128".into()
+                }
+            );
+            assert_eq!(
+                beside(&mut overview, "In Review"),
+                Edit::RemoveTicket {
+                    id: "one".into(),
+                    ticket: "PTT-130".into()
+                }
+            );
+            assert!(
+                (at(&mut overview, "PTT-130").center().y
+                    - at(&mut overview, "In Review").center().y)
+                    .abs()
+                    < 1.0
+            );
+            for name in ["feature/PTT-128", "feature/old-attempt"] {
+                assert_eq!(
+                    beside(&mut overview, name),
+                    Edit::RemoveBranch {
+                        id: "one".into(),
+                        branch: branch(name)
+                    }
+                );
+            }
+            // A merge request's is at the end of its line. One found through a branch takes
+            // the branch off; one an agent linked is hidden.
+            if width < 400.0 {
+                // The buttons wrap here, so none of them marks the end of a line.
+                continue;
+            }
+            let end = at(&mut overview, "Delete item").right() - 4.0;
+            let mut ends = |text: &str| {
+                let y = at(&mut overview, text).center().y;
+                click(&mut overview, egui::pos2(end, y))
+            };
+            assert_eq!(
+                ends("!482"),
+                Edit::RemoveBranch {
+                    id: "one".into(),
+                    branch: branch("feature/PTT-128")
+                }
+            );
+            assert_eq!(
+                ends("!7"),
+                Edit::HideLink {
+                    id: "one".into(),
+                    link: links[0].clone()
+                }
+            );
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
     fn to_dos_and_declared_waits_show_on_the_card_and_decide_who_has_the_ball() {
         use potty::agent::{Declared, State, Wait, WaitOn};
         use potty::items::{Edit, Item, Member, Session, Snapshot, Todo};
@@ -5788,7 +6065,7 @@ mod tests {
         let shown = texts(&mut overview);
         let at = |text: &str| shown.iter().find(|(t, _)| t == text).unwrap().1;
         let cross = egui::pos2(
-            at("Close item").right() - 4.0,
+            at("Delete item").right() - 4.0,
             at("Answer the reviewer").center().y,
         );
         overview.actions.clear();

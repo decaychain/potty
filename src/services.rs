@@ -429,7 +429,7 @@ pub struct TicketState {
 
 /// The stage an item is in, as far as its merge requests tell. The user's own choice wins.
 pub fn stage<'a>(item: &Item, branches: impl IntoIterator<Item = &'a BranchState>) -> Stage {
-    if item.closed || item.stage.is_some() {
+    if item.stage.is_some() {
         return item.stage();
     }
     let (mut reviewing, mut drafting, mut merged) = (false, false, false);
@@ -1416,7 +1416,7 @@ mod tests {
             stage(&item, [&observed(vec![mr("opened", false)])]),
             Stage::Planned
         );
-        item.closed = true;
+        item.stage = Some(Stage::Done);
         assert_eq!(
             stage(&item, [&observed(vec![mr("opened", false)])]),
             Stage::Done

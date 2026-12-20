@@ -5360,7 +5360,7 @@ impl App {
             .map(potty::items::Session::of)
             .collect();
         let mut targets = Vec::new();
-        for item in repo.snapshot.items.values().filter(|item| !item.closed) {
+        for item in repo.snapshot.items.values() {
             let active = item.members.iter().any(|m| live.contains(&m.id));
             let branches = item.branches.iter().cloned().map(Target::Branch);
             let links = item.links.iter().cloned().map(Target::Link);
