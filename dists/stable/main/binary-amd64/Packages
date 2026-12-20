@@ -1,35 +1,35 @@
 Package: potty
-Version: 0.4.23
+Version: 0.4.24
 Architecture: amd64
 Maintainer: Decay Chain <noreply@github.com>
 Homepage: https://github.com/decaychain/potty
 Depends: libc6 (>= 2.39), libgcc-s1 (>= 4.2), libwayland-client0, libwayland-cursor0, libwayland-egl1, libxkbcommon0, libvulkan1, fonts-dejavu-core
-Recommends: potty-tools (= 0.4.23)
+Recommends: potty-tools (= 0.4.24)
 Priority: optional
 Section: x11
-Filename: pool/main/p/potty/potty_0.4.23_amd64.deb
-Size: 8643996
-SHA256: 4769734f657bbdd9f58469f767bcf66ffb89b625dc6668bfb682136457f7cefc
-SHA1: 136d39d6b9e4d907e730ae87778e8d589a68b116
-MD5sum: 4c8e481e56bba817a5392e0b0bdc13fe
+Filename: pool/main/p/potty/potty_0.4.24_amd64.deb
+Size: 8637966
+SHA256: 3af14e62486c79042a0d271f17af09706229a6eb7a212296a66315eff22b74ec
+SHA1: 808fba67ad9409296343f37a6ec2948c2a9cc1c8
+MD5sum: 3fb8d85d20e7db199291152662fabec1
 Description: GPU-accelerated terminal emulator with visual tabs and panes
  potty is a GPU-accelerated terminal emulator in Rust with a deliberately
  visual, pointer-driven take on tabs and panes. It is Wayland-native, with a
  custom per-cell GPU renderer and real multiplexing.
 
 Package: potty-tools
-Version: 0.4.23
+Version: 0.4.24
 Architecture: amd64
 Maintainer: Decay Chain <noreply@github.com>
 Homepage: https://github.com/decaychain/potty
 Depends: libc6 (>= 2.39), libgcc-s1 (>= 4.2)
 Priority: optional
 Section: utils
-Filename: pool/main/p/potty-tools/potty-tools_0.4.23_amd64.deb
-Size: 1041342
-SHA256: 4a1100719f7c0634fe03049b6566ecc07a9e4f116976ac9fa3962fde7246e615
-SHA1: 4c3bf5d32c384752c1f3291c0f8c29fc575a6339
-MD5sum: 4e102e9b4cc5dacc26b92ec8b88e4466
+Filename: pool/main/p/potty-tools/potty-tools_0.4.24_amd64.deb
+Size: 1041400
+SHA256: 32a33a6ebea2ffb3fd55e407c6c8115d75effd63afd0b6a2caddf3fe2816fdfa
+SHA1: 31044ceffbe79e2c42366ff66d16f48d99b095fa
+MD5sum: 5af6538c25f47fc641226b76d2e923c1
 Description: Remote-session and notification helpers for potty
  Helper programs for potty that carry none of the GUI dependencies:
  potty-session is the SSH persistence daemon, and potty-notify is the
